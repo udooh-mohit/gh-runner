@@ -133,6 +133,7 @@ jobs, with the CPU and memory limits lowered and swap added.
    tokens are cached per org and renewed 5 minutes before they expire; a 401 gets one new token and one retry.
    Per-org tokens remain as a fallback, and an org's own token wins over the App.
 10. A failure in one org is logged and the other orgs carry on. An org the App is not installed on is skipped.
+    A dropped connection or timeout is retried once for reads and updates, then logged; it never stops the service.
 11. Logs every change with a UTC timestamp. The App key, JWTs and tokens never appear in logs or `state.json`.
 
 ## 6. How it works
@@ -305,7 +306,7 @@ Workflows and labels do not change. To force a CPU type while both are online, u
 | Compose files | `docker compose config` passed. Not deployed. |
 | Runner image | Not built on ARM64 or x86. |
 | Acceptance workflow | YAML parses. Not run. |
-| Switcher | 50 unit tests pass against a fake GitHub, including GitHub App sign-in checked with a real RSA signature. Token mode has run against `udooh-com`; App sign-in has not run against real GitHub yet. |
+| Switcher | 56 unit tests pass against a fake GitHub, including GitHub App sign-in checked with a real RSA signature. Token mode has run against `udooh-com`; App sign-in has not run against real GitHub yet. |
 
 Most likely to need a fix on first deploy:
 

@@ -5,10 +5,14 @@ The GitHub App tests sign with a throwaway RSA key and the fake checks every JWT
 """
 import base64
 import datetime as dt
+import http.client
 import os
 import re
+import socket
 import tempfile
 import unittest
+import urllib.error
+from unittest import mock
 
 import jwt as pyjwt
 from cryptography.hazmat.primitives import serialization
@@ -38,6 +42,7 @@ class FakeGitHub:
         self.jwts_seen = []
         self.tokens_issued = []
         self.rejected_tokens = set()  # installation tokens GitHub answers with 401
+        self.drops = {}               # (method, path prefix) -> times to drop the connection with no answer
         self.reject_every_token = False
 
     def jwt_is_valid(self, token):
@@ -58,6 +63,10 @@ class FakeGitHub:
     def transport(self, method, url, headers, body):
         path = url.replace("https://api.github.com", "")
         self.requests.append((method, path))
+        for (drop_method, prefix), times in self.drops.items():
+            if method == drop_method and path.startswith(prefix) and times:
+                self.drops[(drop_method, prefix)] = times - 1
+                raise rs.NetworkError(method, path, "RemoteDisconnected: Remote end closed connection without response")
         self.tokens_seen.add(headers["Authorization"])
         for prefix, status in self.fail.items():
             if path.startswith(prefix):
@@ -115,10 +124,11 @@ class Base(unittest.TestCase):
         self.gh = FakeGitHub()
         self.logs = []
 
-    def cycle(self, env=None, state=None, today=TODAY):
+    def cycle(self, env=None, state=None, today=TODAY, client=None):
         cfg = rs.load_config({**BASE_ENV, **(env or {})})
         state = {} if state is None else state
-        rs.run_cycle(cfg, state, lambda org: rs.GitHub(cfg.api, cfg.tokens[org], self.gh.transport), today, self.logs.append)
+        client = client or (lambda cfg, org: rs.GitHub(cfg.api, cfg.tokens[org], self.gh.transport))
+        rs.run_cycle(cfg, state, lambda org: client(cfg, org), today, self.logs.append)
         return state
 
 
@@ -694,6 +704,84 @@ class AppAuthTests(AppBase):
         haystack = "\n".join([*self.logs, *errors, saved])
         for secret in self.secrets():
             self.assertNotIn(secret, haystack)
+
+
+class NetworkTests(Base):
+    BOTH_ONLINE = [("udooh-full", "online"), ("udooh-lite", "online")]
+
+    def client(self):
+        return rs.GitHub("https://api.github.com", "tok", self.gh.transport, sleep=lambda seconds: None)
+
+    def test_the_transport_turns_a_dropped_connection_into_a_network_error(self):
+        failures = [http.client.RemoteDisconnected("Remote end closed connection without response"),
+                    urllib.error.URLError(socket.gaierror("Name or service not known")),
+                    TimeoutError("timed out"),
+                    ConnectionResetError("reset by peer")]
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                with mock.patch("urllib.request.urlopen", side_effect=failure), \
+                        self.assertRaises(rs.NetworkError) as caught:
+                    rs.urllib_transport("GET", "https://api.github.com/orgs/acme/repos?page=1",
+                                        {"Authorization": "Bearer tok-secret"}, None)
+                self.assertIsInstance(caught.exception, rs.ApiError)    # handled wherever API errors are
+                self.assertIn("GET /orgs/acme/repos", str(caught.exception))
+                self.assertNotIn("tok-secret", str(caught.exception))
+
+    def test_a_read_or_update_is_retried_once(self):
+        self.gh.runners["acme"] = self.BOTH_ONLINE
+        self.gh.drops[("GET", "/orgs/acme/actions/runners")] = 1
+        status, _ = self.client().call("GET", "/orgs/acme/actions/runners")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.gh.requests.count(("GET", "/orgs/acme/actions/runners")), 2)
+        self.gh.variables["acme/api"] = {"RUNNER": "old"}
+        self.gh.drops[("PATCH", "/repos/acme/api/")] = 1
+        self.client().call("PATCH", "/repos/acme/api/actions/variables/RUNNER", {"name": "RUNNER", "value": "new"})
+        self.assertEqual(self.gh.variables["acme/api"], {"RUNNER": "new"})
+
+    def test_a_second_drop_raises_and_a_create_is_never_repeated(self):
+        self.gh.drops[("GET", "/orgs/acme/actions/runners")] = 2
+        with self.assertRaises(rs.NetworkError):
+            self.client().call("GET", "/orgs/acme/actions/runners")
+        self.assertEqual(self.gh.requests.count(("GET", "/orgs/acme/actions/runners")), 2)
+        self.gh.drops[("POST", "/repos/acme/api/")] = 1
+        with self.assertRaises(rs.NetworkError):
+            self.client().call("POST", "/repos/acme/api/actions/variables", {"name": "RUNNER", "value": "x"})
+        self.assertEqual(self.gh.requests.count(("POST", "/repos/acme/api/actions/variables")), 1)
+
+    def test_a_dropped_write_fails_that_repo_only(self):
+        self.gh.runners["acme"] = self.BOTH_ONLINE
+        for name in ("api", "site"):
+            self.gh.add_repo("acme", name)
+            self.gh.variables[f"acme/{name}"] = {"RUNNER": "old"}
+        self.gh.drops[("PATCH", "/repos/acme/api/")] = 2           # fails twice: retried once, then given up
+        state = self.cycle(client=lambda cfg, org: rs.GitHub(cfg.api, cfg.tokens[org], self.gh.transport,
+                                                              sleep=lambda seconds: None))
+        self.assertEqual(self.gh.variables["acme/site"], {"RUNNER": "udooh-full"})
+        self.assertTrue(any(line.startswith("ERROR: acme/api: could not set RUNNER=udooh-full, network error")
+                            for line in self.logs), self.logs)
+        self.assertNotIn("acme/api", state["repos"])                 # tried again next check
+        self.assertTrue(self.logs[-1].endswith(", 1 failed"), self.logs[-1])
+
+    def test_a_dropped_org_read_skips_that_org_and_the_next_runs(self):
+        self.gh.runners["acme"] = self.BOTH_ONLINE
+        self.gh.add_repo("acme", "api")
+        self.gh.drops[("GET", "/orgs/broken/")] = 99
+        self.cycle({"ORGS": "broken,acme"}, client=lambda cfg, org: rs.GitHub(
+            cfg.api, cfg.tokens[org], self.gh.transport, sleep=lambda seconds: None))
+        self.assertTrue(any(line.startswith("ERROR: broken: skipped this cycle, network error") for line in self.logs),
+                        self.logs)
+        self.assertEqual(self.gh.variables["acme/api"], {"RUNNER": "udooh-full"})
+
+    def test_anything_unexpected_is_logged_and_the_loop_goes_on(self):
+        cfg = rs.load_config(BASE_ENV)
+
+        def broken(org):
+            raise RuntimeError("something nobody planned for")
+
+        rs.safe_cycle(cfg, {}, broken, TODAY, self.logs.append)
+        self.assertEqual(len(self.logs), 1)
+        self.assertTrue(self.logs[0].startswith("ERROR: this check stopped early, RuntimeError: something nobody "
+                                                "planned for"), self.logs)
 
 
 if __name__ == "__main__":

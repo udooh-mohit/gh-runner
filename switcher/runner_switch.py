@@ -14,12 +14,14 @@ import argparse
 import base64
 import binascii
 import datetime as dt
+import http.client
 import json
 import os
 import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
@@ -44,6 +46,14 @@ class ApiError(Exception):
     def __init__(self, status: int, method: str, path: str):
         super().__init__(f"GitHub API {method} {path} returned {status}")
         self.status = status
+
+
+class NetworkError(ApiError):
+    """The connection failed before GitHub answered: dropped, reset, timed out, or no DNS."""
+
+    def __init__(self, method: str, path: str, reason: str):
+        Exception.__init__(self, f"network error on {method} {path}: {reason}")
+        self.status = 0
 
 
 class AuthError(Exception):
@@ -222,14 +232,23 @@ def _load_app(env: dict, orgs: list):
 
 
 def urllib_transport(method: str, url: str, headers: dict, body):
+    """Returns (status, data) for any answer from GitHub. Raises NetworkError when there is none."""
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path + (f"?{parts.query}" if parts.query else "")
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             raw = response.read()
             return response.status, (json.loads(raw) if raw else None)
     except urllib.error.HTTPError as error:
         return error.code, None
+    except urllib.error.URLError as error:
+        raise NetworkError(method, path, f"{type(error.reason).__name__}: {error.reason}") from None
+    except (http.client.HTTPException, OSError) as error:   # dropped, reset or timed out mid-request
+        raise NetworkError(method, path, f"{type(error).__name__}: {error}") from None
+    except ValueError:
+        raise NetworkError(method, path, "the answer was not valid JSON") from None
 
 
 def github_headers(bearer: str) -> dict:
@@ -290,10 +309,13 @@ class AppAuth:
 
 
 class GitHub:
-    def __init__(self, api: str, token, transport=urllib_transport):
+    RETRY_PAUSE = 2                                  # seconds before the one retry after a network error
+    REPEATABLE = ("GET", "PATCH", "PUT", "DELETE")   # safe to send twice; a POST that may have landed is not
+
+    def __init__(self, api: str, token, transport=urllib_transport, sleep=time.sleep):
         """token is a string, or a function token(refresh) that returns a GitHub App installation token
         and mints a new one when refresh is True."""
-        self.api, self._token, self._transport = api, token, transport
+        self.api, self._token, self._transport, self._sleep = api, token, transport, sleep
 
     def _send(self, method: str, path: str, body, refresh: bool):
         headers = github_headers(self._token(refresh) if callable(self._token) else self._token)
@@ -301,13 +323,24 @@ class GitHub:
             headers["Content-Type"] = "application/json"
         return self._transport(method, f"{self.api}{path}", headers, body)
 
+    def _attempt(self, method: str, path: str, body, refresh: bool):
+        """One send, and one more after a network error when the request is safe to repeat."""
+        try:
+            return self._send(method, path, body, refresh)
+        except NetworkError:
+            if method not in self.REPEATABLE:
+                raise
+            self._sleep(self.RETRY_PAUSE)
+            return self._send(method, path, body, refresh=False)
+
     def call(self, method: str, path: str, body=None):
         """Returns (status, data). Raises ApiError on anything but 2xx, and 404 on a read.
         A 404 on a write means the token cannot see the repo, so it is an error, never a success.
-        With a GitHub App, a 401 mints a new installation token once and retries once."""
-        status, data = self._send(method, path, body, refresh=False)
+        With a GitHub App, a 401 mints a new installation token once and retries once.
+        A network error is retried once for requests that are safe to repeat, then raises NetworkError."""
+        status, data = self._attempt(method, path, body, refresh=False)
         if status == 401 and callable(self._token):
-            status, data = self._send(method, path, body, refresh=True)
+            status, data = self._attempt(method, path, body, refresh=True)
         if 200 <= status < 300 or (status == 404 and method == "GET"):
             return status, data
         raise ApiError(status, method, path)
@@ -524,6 +557,15 @@ def run_cycle(cfg: Config, state: dict, make_client, today: dt.date, log) -> Non
     state["cycle"] = cycle + 1
 
 
+def safe_cycle(cfg: Config, state: dict, make_client, today: dt.date, log) -> None:
+    """run_cycle, but nothing it raises can stop the loop: the next check simply runs."""
+    try:
+        run_cycle(cfg, state, make_client, today, log)
+    except Exception as error:   # the last line of defence, by design
+        log(f"ERROR: this check stopped early, {type(error).__name__}: {error}; "
+            f"the next check runs in {cfg.interval}s")
+
+
 def client_factory(cfg: Config, transport=urllib_transport, now=time.time):
     """Returns make_client(org). Orgs with a token use it; the others share one AppAuth, so
     installation ids and tokens are cached across cycles."""
@@ -582,7 +624,7 @@ def main(argv=None) -> int:
     state["cycle"] = 0
     while True:
         today = dt.datetime.now(dt.timezone.utc).date()
-        run_cycle(cfg, state, make_client, today, log)
+        safe_cycle(cfg, state, make_client, today, log)
         if not cfg.dry_run:
             save_state(cfg.state_file, state)
         if args.once:

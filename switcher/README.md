@@ -66,6 +66,9 @@ A bad key setting stops the switcher at start with a `config error:` line that s
 5. Problems start with `ERROR:` (a repo it could not set, an org skipped this check) or `WARNING:` (minutes
    unreadable), so log viewers colour them and you can search for them. A run with no problems contains neither
    word, and the summary names failures only when there are some (`, 2 failed`).
+6. Network trouble (GitHub dropping the connection, a timeout, no DNS) is an `ERROR: ... network error ...` line,
+   never a crash. Reads and updates are retried once first; a create is not, as it may already have landed.
+   A failed repo is tried again on the next check, and one org's trouble does not stop the others.
 
 ## Tests
 

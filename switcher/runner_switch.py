@@ -5,7 +5,7 @@ Per org it reads a strategy, checks whether the self-hosted runners are online,
 and creates or updates one Actions variable per repo. It only ever touches that
 one variable, and never on a repo listed in EXCLUDE_REPOS.
 
-Standard library only, plus the openssl command for GitHub App sign-in.
+Standard library, plus PyJWT and cryptography (requirements.txt) for GitHub App sign-in.
 Configuration comes from environment variables, see .env.example.
 """
 from __future__ import annotations
@@ -17,13 +17,16 @@ import datetime as dt
 import json
 import os
 import re
-import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 STRATEGIES = ("self-hosted-only", "github-only", "self-hosted-first", "github-first")
 KINDS = ("full", "lite")
@@ -44,14 +47,18 @@ class ApiError(Exception):
 
 
 class AuthError(Exception):
-    """GitHub App sign-in failed. The message never contains the key or a token."""
+    """GitHub App sign-in failed. The message never contains the key, a JWT or a token."""
+
+
+class AppNotInstalled(AuthError):
+    pass
 
 
 @dataclass
 class AppSettings:
     app_id: str
-    key: bytes                # PEM private key
-    installations: dict       # org -> installation id, or None to look it up
+    key: rsa.RSAPrivateKey = field(repr=False)   # kept out of repr, so it cannot reach a log or a traceback
+    installations: dict = field(default_factory=dict)   # org -> installation id, or None to look it up
 
 
 @dataclass
@@ -169,20 +176,42 @@ def load_config(env: dict) -> Config:
 
 def _load_app(env: dict, orgs: list):
     app_id = env.get("GITHUB_APP_ID", "").strip()
-    key_b64 = env.get("GITHUB_APP_PRIVATE_KEY_B64", "").strip()
-    if not app_id and not key_b64:
+    key_b64 = "".join(env.get("GITHUB_APP_PRIVATE_KEY_B64", "").split())   # base64 wrapped over lines is fine
+    key_file = env.get("GITHUB_APP_PRIVATE_KEY_FILE", "").strip()
+    if not (app_id or key_b64 or key_file):
         return None
-    if not (app_id and key_b64):
-        raise ConfigError("set both GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY_B64, or neither")
+    if key_b64 and key_file:
+        raise ConfigError("set GITHUB_APP_PRIVATE_KEY_B64 or GITHUB_APP_PRIVATE_KEY_FILE, not both")
+    if not app_id:
+        raise ConfigError("a GitHub App private key is set but GITHUB_APP_ID is empty")
     if not app_id.isdigit():
         raise ConfigError("GITHUB_APP_ID must be the App's numeric ID, shown on the App's settings page")
+    if not (key_b64 or key_file):
+        raise ConfigError("GITHUB_APP_ID is set but there is no key: "
+                          "set GITHUB_APP_PRIVATE_KEY_B64 or GITHUB_APP_PRIVATE_KEY_FILE")
+    if key_file:
+        source = "GITHUB_APP_PRIVATE_KEY_FILE"
+        try:
+            with open(key_file, "rb") as handle:
+                pem = handle.read()
+        except OSError:
+            raise ConfigError(f"GITHUB_APP_PRIVATE_KEY_FILE: cannot read {key_file}") from None
+    else:
+        source = "GITHUB_APP_PRIVATE_KEY_B64"
+        if key_b64.startswith("-----BEGIN"):
+            raise ConfigError("GITHUB_APP_PRIVATE_KEY_B64 is not valid base64: it holds the PEM itself. "
+                              "Encode the .pem file on one line: base64 -w0 app.pem")
+        try:
+            pem = base64.b64decode(key_b64, validate=True)
+        except (binascii.Error, ValueError):
+            raise ConfigError("GITHUB_APP_PRIVATE_KEY_B64 is not valid base64. "
+                              "Encode the .pem file on one line: base64 -w0 app.pem") from None
     try:
-        key = base64.b64decode(key_b64, validate=True)
-    except (binascii.Error, ValueError):
-        raise ConfigError("GITHUB_APP_PRIVATE_KEY_B64 is not base64. Encode the .pem file on one line: "
-                          "base64 -w0 app.pem") from None
-    if b"-----BEGIN" not in key or b"PRIVATE KEY-----" not in key:
-        raise ConfigError("GITHUB_APP_PRIVATE_KEY_B64 does not decode to a PEM private key")
+        key = serialization.load_pem_private_key(pem, password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        raise ConfigError(f"{source} is not a PEM private key") from None
+    if not isinstance(key, rsa.RSAPrivateKey):
+        raise ConfigError(f"{source} is not an RSA private key; GitHub App keys are RSA")
     installations = {}
     for org in orgs:
         value = env.get(f"GITHUB_APP_INSTALLATION_ID_{env_key(org)}", "").strip()
@@ -203,99 +232,82 @@ def urllib_transport(method: str, url: str, headers: dict, body):
         return error.code, None
 
 
-def b64url(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-
-
-def openssl_sign(key_pem: bytes, data: bytes) -> bytes:
-    """RS256 signature, made by the openssl command as the runner does. The key sits in a private
-    temp file only while openssl runs."""
-    fd, path = tempfile.mkstemp(prefix="app-key-")
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(key_pem)
-        result = subprocess.run(["openssl", "dgst", "-sha256", "-sign", path, "-binary"],
-                                input=data, capture_output=True, check=False)
-    except FileNotFoundError:
-        raise AuthError("the openssl command is not installed") from None
-    finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-    if result.returncode != 0 or not result.stdout:
-        raise AuthError("openssl could not sign with GITHUB_APP_PRIVATE_KEY_B64; is it the App's private key?")
-    return result.stdout
+def github_headers(bearer: str) -> dict:
+    return {"Authorization": f"Bearer {bearer}", "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "udooh-runner-switch"}
 
 
 class AppAuth:
     """Turns the GitHub App's key into an installation token per org, and renews it before it expires."""
 
-    RENEW_BEFORE = 300   # seconds
+    RENEW_BEFORE = 300   # seconds before expires_at
 
-    def __init__(self, api: str, app: AppSettings, transport=urllib_transport, signer=openssl_sign, clock=time.time):
-        self._api, self._app, self._transport, self._signer, self._clock = api, app, transport, signer, clock
+    def __init__(self, api: str, app: AppSettings, transport=urllib_transport, now=time.time):
+        self._api, self._app, self._transport, self._now = api, app, transport, now
         self._installations = dict(app.installations)
-        self._cache = {}   # org -> (token, expires at, epoch seconds)
+        self._from_env = {org for org, installation in app.installations.items() if installation}
+        self._cache = {}   # org -> (token, expires at in epoch seconds); memory only, never saved
 
     def _jwt(self) -> str:
-        now = int(self._clock())
-        compact = {"separators": (",", ":")}
-        header = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, **compact).encode())
-        payload = b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": self._app.app_id}, **compact).encode())
-        signature = b64url(self._signer(self._app.key, f"{header}.{payload}".encode()))
-        return f"{header}.{payload}.{signature}"
+        issued = int(self._now())
+        claims = {"iat": issued - 60, "exp": issued + 540, "iss": self._app.app_id}
+        return jwt.encode(claims, self._app.key, algorithm="RS256")
 
-    def _call(self, method: str, path: str, jwt: str):
-        headers = {"Authorization": f"Bearer {jwt}", "Accept": "application/vnd.github+json",
-                   "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "udooh-runner-switch"}
-        return self._transport(method, f"{self._api}{path}", headers, None)
+    def _call(self, method: str, path: str, app_jwt: str):
+        return self._transport(method, f"{self._api}{path}", github_headers(app_jwt), None)
 
-    def token(self, org: str) -> str:
+    def token(self, org: str, refresh: bool = False) -> str:
+        """The org's installation token: the cached one, or a new one when refresh is set or it has
+        under RENEW_BEFORE seconds left."""
         cached = self._cache.get(org)
-        if cached and cached[1] - self._clock() > self.RENEW_BEFORE:
+        if cached and not refresh and cached[1] - self._now() > self.RENEW_BEFORE:
             return cached[0]
-        jwt = self._jwt()
+        self._cache.pop(org, None)
+        app_jwt = self._jwt()
         installation = self._installations.get(org)
         if not installation:
-            status, data = self._call("GET", f"/orgs/{org}/installation", jwt)
+            status, data = self._call("GET", f"/orgs/{org}/installation", app_jwt)
             if status == 404:
-                raise AuthError(f"the GitHub App {self._app.app_id} is not installed on {org}")
+                raise AppNotInstalled(f"GitHub App {self._app.app_id} is not installed on {org}")
             if status == 401:
-                raise AuthError(f"GitHub rejected the App sign-in (401): check GITHUB_APP_ID, "
-                                f"GITHUB_APP_PRIVATE_KEY_B64 and the server clock")
+                raise AuthError("GitHub rejected the App's sign-in (401): check GITHUB_APP_ID, "
+                                "the private key and the server clock")
             if status != 200 or not isinstance(data, dict) or not data.get("id"):
                 raise AuthError(f"could not find the App's installation on {org} (GitHub returned {status})")
             installation = str(data["id"])
             self._installations[org] = installation
-        status, data = self._call("POST", f"/app/installations/{installation}/access_tokens", jwt)
+        status, data = self._call("POST", f"/app/installations/{installation}/access_tokens", app_jwt)
         if status != 201 or not isinstance(data, dict) or not data.get("token"):
+            if org not in self._from_env:
+                self._installations.pop(org, None)   # the App may have been reinstalled: look it up again
             raise AuthError(f"could not get an installation token for {org} (GitHub returned {status})")
         try:
             expires = dt.datetime.fromisoformat(str(data.get("expires_at")).replace("Z", "+00:00")).timestamp()
         except ValueError:
-            expires = self._clock() + 3600
+            expires = self._now() + 3600
         self._cache[org] = (data["token"], expires)
         return data["token"]
 
 
 class GitHub:
     def __init__(self, api: str, token, transport=urllib_transport):
-        """token is a string, or a function that returns one (the GitHub App's installation token)."""
+        """token is a string, or a function token(refresh) that returns a GitHub App installation token
+        and mints a new one when refresh is True."""
         self.api, self._token, self._transport = api, token, transport
+
+    def _send(self, method: str, path: str, body, refresh: bool):
+        headers = github_headers(self._token(refresh) if callable(self._token) else self._token)
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        return self._transport(method, f"{self.api}{path}", headers, body)
 
     def call(self, method: str, path: str, body=None):
         """Returns (status, data). Raises ApiError on anything but 2xx, and 404 on a read.
-        A 404 on a write means the token cannot see the repo, so it is an error, never a success."""
-        headers = {
-            "Authorization": f"Bearer {self._token() if callable(self._token) else self._token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "udooh-runner-switch",
-        }
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-        status, data = self._transport(method, f"{self.api}{path}", headers, body)
+        A 404 on a write means the token cannot see the repo, so it is an error, never a success.
+        With a GitHub App, a 401 mints a new installation token once and retries once."""
+        status, data = self._send(method, path, body, refresh=False)
+        if status == 401 and callable(self._token):
+            status, data = self._send(method, path, body, refresh=True)
         if 200 <= status < 300 or (status == 404 and method == "GET"):
             return status, data
         raise ApiError(status, method, path)
@@ -504,9 +516,25 @@ def run_cycle(cfg: Config, state: dict, make_client, today: dt.date, log) -> Non
     for org in cfg.orgs:
         try:
             run_org(cfg, org, make_client(org), state, today, log, full_check)
+        except AppNotInstalled:
+            log(f"{org}: GitHub App not installed on this org")
         except (ApiError, AuthError) as error:
             log(f"{org}: skipped this cycle, {error}")
     state["cycle"] = cycle + 1
+
+
+def client_factory(cfg: Config, transport=urllib_transport, now=time.time):
+    """Returns make_client(org). Orgs with a token use it; the others share one AppAuth, so
+    installation ids and tokens are cached across cycles."""
+    auth = AppAuth(cfg.api, cfg.app, transport, now) if cfg.app else None
+
+    def make_client(org: str) -> GitHub:
+        token = cfg.tokens[org]
+        if token is not None:
+            return GitHub(cfg.api, token, transport)
+        return GitHub(cfg.api, lambda refresh=False: auth.token(org, refresh), transport)
+
+    return make_client
 
 
 def load_state(path: str) -> dict:
@@ -547,11 +575,7 @@ def main(argv=None) -> int:
         f"excluded: {', '.join(sorted(cfg.exclude)) or 'none'}")
     for line in describe_config(cfg):
         log(line)
-    auth = AppAuth(cfg.api, cfg.app) if cfg.app else None
-
-    def make_client(org: str) -> GitHub:
-        return GitHub(cfg.api, cfg.tokens[org] or (lambda: auth.token(org)))
-
+    make_client = client_factory(cfg)
     state = {} if cfg.dry_run else load_state(cfg.state_file)
     # A restart is the moment someone reads the log, so its first check lists every repo and the minutes.
     state["cycle"] = 0

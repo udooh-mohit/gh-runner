@@ -1,0 +1,4 @@
+# GitHub App sign-in. Exact pins; the Docker build installs ready-built wheels only.
+# cryptography is pinned too because runner_switch.py imports it directly to check the App key.
+PyJWT[crypto]==2.15.1
+cryptography==51.0.1

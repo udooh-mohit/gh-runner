@@ -1,16 +1,18 @@
-"""Tests for runner_switch. Run: python3 -m unittest -v   (from this folder)
+"""Tests for runner_switch. Run: python3 -m unittest -v   (from this folder, with requirements.txt installed)
 
-No network and no wall clock: GitHub is a fake, the date is pinned.
+No network and no wall clock: GitHub is a fake, the date and the clock are pinned.
+The GitHub App tests sign with a throwaway RSA key and the fake checks every JWT against its public half.
 """
 import base64
 import datetime as dt
-import json
 import os
 import re
-import shutil
-import subprocess
 import tempfile
 import unittest
+
+import jwt as pyjwt
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 import runner_switch as rs
 
@@ -30,7 +32,25 @@ class FakeGitHub:
         self.requests = []
         self.tokens_seen = set()
         self.app_installations = {}   # org -> installation id the fake App is installed with
-        self.tokens_issued = 0
+        self.app_id = None            # set with the App's public key and clock to accept App JWTs
+        self.app_public_key = None
+        self.now = None
+        self.jwts_seen = []
+        self.tokens_issued = []
+        self.rejected_tokens = set()  # installation tokens GitHub answers with 401
+        self.reject_every_token = False
+
+    def jwt_is_valid(self, token):
+        """A real signature check with the public key, then the claims against the pinned clock."""
+        try:
+            claims = pyjwt.decode(token, self.app_public_key, algorithms=["RS256"],
+                                  options={"verify_exp": False, "verify_iat": False, "verify_nbf": False,
+                                           "require": ["iat", "exp", "iss"]})
+        except pyjwt.InvalidTokenError:
+            return False
+        self.jwts_seen.append(token)
+        now = int(self.now())
+        return claims["iss"] == self.app_id and claims["iat"] == now - 60 and claims["exp"] == now + 540
 
     def add_repo(self, org, name, **extra):
         self.repos.setdefault(org, []).append({"full_name": f"{org}/{name}", **extra})
@@ -42,18 +62,26 @@ class FakeGitHub:
         for prefix, status in self.fail.items():
             if path.startswith(prefix):
                 return status, None
+        bearer = headers["Authorization"].removeprefix("Bearer ")
+        app_endpoint = re.match(r"^/orgs/([^/]+)/installation$", path) or re.match(
+            r"^/app/installations/(\d+)/access_tokens$", path)
+        if app_endpoint and not self.jwt_is_valid(bearer):
+            return 401, None
+        if not app_endpoint and (bearer in self.rejected_tokens or
+                                 (self.reject_every_token and bearer in self.tokens_issued)):
+            return 401, None
         match = re.match(r"^/orgs/([^/]+)/installation$", path)
         if match:
-            assert headers["Authorization"].count(".") == 2, "installation lookup must use the App JWT"
             installation = self.app_installations.get(match[1])
             return (200, {"id": installation}) if installation else (404, None)
         match = re.match(r"^/app/installations/(\d+)/access_tokens$", path)
         if match and method == "POST":
-            assert headers["Authorization"].count(".") == 2, "token exchange must use the App JWT"
             if int(match[1]) not in self.app_installations.values():
                 return 404, None
-            self.tokens_issued += 1
-            return 201, {"token": f"inst-{match[1]}-{self.tokens_issued}", "expires_at": "2026-12-14T13:00:00Z"}
+            token = f"ghs_fake{len(self.tokens_issued) + 1:04d}"
+            self.tokens_issued.append(token)
+            expires = dt.datetime.fromtimestamp(int(self.now()) + 3600, dt.timezone.utc)
+            return 201, {"token": token, "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
         page = int((re.search(r"[?&]page=(\d+)", path) or [0, 1])[1])
         window = slice((page - 1) * 100, page * 100)
 
@@ -403,126 +431,237 @@ class LogTests(Base):
                                    "every repo is re-checked and listed every 30 checks")
 
 
-FAKE_KEY = b"-----BEGIN RSA PRIVATE KEY-----\nnot-a-real-key\n-----END RSA PRIVATE KEY-----\n"
-FAKE_KEY_B64 = base64.b64encode(FAKE_KEY).decode()
-APP_ENV = {"ORGS": "acme", "GITHUB_APP_ID": "12345", "GITHUB_APP_PRIVATE_KEY_B64": FAKE_KEY_B64,
-           "DRY_RUN": "false", "FLIP_AFTER_CHECKS": "1"}
 NOON = dt.datetime(2026, 12, 14, 12, 0, tzinfo=dt.timezone.utc).timestamp()
 
 
-def fake_signer(key, data):
-    assert key == FAKE_KEY
-    return b"sig:" + data[-8:]
+def new_rsa_pem():
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                            serialization.NoEncryption())
+    return pem, key.public_key()
 
 
-class AppConfigTests(unittest.TestCase):
+class AppBase(unittest.TestCase):
+    """A throwaway App key per test, a fake GitHub that verifies its JWTs, and a pinned clock."""
+
+    def setUp(self):
+        self.pem, public_key = new_rsa_pem()
+        self.key_b64 = base64.b64encode(self.pem).decode()
+        self.clock = NOON
+        self.gh = FakeGitHub()
+        self.gh.app_id, self.gh.app_public_key, self.gh.now = "12345", public_key, lambda: self.clock
+        self.gh.app_installations["acme"] = 42
+        self.logs = []
+        self.env = {"ORGS": "acme", "GITHUB_APP_ID": "12345", "GITHUB_APP_PRIVATE_KEY_B64": self.key_b64,
+                    "DRY_RUN": "false", "FLIP_AFTER_CHECKS": "1"}
+
+    def clients(self, **env):
+        cfg = rs.load_config({**self.env, **env})
+        return cfg, rs.client_factory(cfg, self.gh.transport, lambda: self.clock)
+
+    def cycles(self, count=1, state=None, **env):
+        cfg, make_client = self.clients(**env)
+        state = {} if state is None else state
+        for _ in range(count):
+            rs.run_cycle(cfg, state, make_client, TODAY, self.logs.append)
+        return cfg, state
+
+    def secrets(self):
+        body = [line for line in self.pem.decode().splitlines() if "-----" not in line]
+        return [self.key_b64, *body, *self.gh.jwts_seen, *self.gh.tokens_issued]
+
+
+class AppConfigTests(AppBase):
     def test_app_is_used_when_set(self):
-        cfg = rs.load_config(APP_ENV)
+        cfg = rs.load_config(self.env)
         self.assertEqual(cfg.tokens, {"acme": None})
-        self.assertEqual((cfg.app.app_id, cfg.app.key, cfg.app.installations), ("12345", FAKE_KEY, {"acme": None}))
+        self.assertEqual((cfg.app.app_id, cfg.app.installations), ("12345", {"acme": None}))
         self.assertEqual(rs.credential(cfg, "acme"), "GitHub App 12345")
 
+    def test_key_can_come_from_a_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "app.pem")
+            with open(path, "wb") as handle:
+                handle.write(self.pem)
+            env = {**self.env, "GITHUB_APP_PRIVATE_KEY_FILE": path}
+            del env["GITHUB_APP_PRIVATE_KEY_B64"]
+            cfg = rs.load_config(env)
+        self.assertEqual(cfg.app.app_id, "12345")
+
+    def test_wrapped_base64_is_accepted(self):
+        wrapped = "\n".join(self.key_b64[i:i + 76] for i in range(0, len(self.key_b64), 76))
+        self.assertEqual(rs.load_config({**self.env, "GITHUB_APP_PRIVATE_KEY_B64": wrapped}).app.app_id, "12345")
+
     def test_org_token_beats_app_and_app_beats_shared_token(self):
-        cfg = rs.load_config({**APP_ENV, "ORGS": "acme,udooh-org", "GITHUB_TOKEN": "shared", "GITHUB_TOKEN_UDOOH_ORG": "own"})
+        cfg = rs.load_config({**self.env, "ORGS": "acme,udooh-org", "GITHUB_TOKEN": "shared",
+                              "GITHUB_TOKEN_UDOOH_ORG": "own"})
         self.assertEqual(cfg.tokens, {"acme": None, "udooh-org": "own"})
 
     def test_installation_id_per_org(self):
-        cfg = rs.load_config({**APP_ENV, "GITHUB_APP_INSTALLATION_ID_ACME": "777"})
+        cfg = rs.load_config({**self.env, "GITHUB_APP_INSTALLATION_ID_ACME": "777"})
         self.assertEqual(cfg.app.installations, {"acme": "777"})
         self.assertEqual(rs.credential(cfg, "acme"), "GitHub App 12345 (installation 777)")
 
-    def test_rejects_bad_app_settings(self):
-        bad = [
-            {"GITHUB_APP_PRIVATE_KEY_B64": ""},                       # id without key
-            {"GITHUB_APP_ID": ""},                                    # key without id
-            {"GITHUB_APP_ID": "my-app"},
-            {"GITHUB_APP_PRIVATE_KEY_B64": "not base64!"},
-            {"GITHUB_APP_PRIVATE_KEY_B64": base64.b64encode(b"hello").decode()},
-            {"GITHUB_APP_INSTALLATION_ID_ACME": "abc"},
+    def test_no_credential_names_the_org(self):
+        with self.assertRaises(rs.ConfigError) as caught:
+            rs.load_config({"ORGS": "acme,udooh-org", "GITHUB_TOKEN_ACME": "t"})
+        self.assertIn("udooh-org", str(caught.exception))
+
+    def test_config_errors_say_what_is_wrong_without_echoing_the_key(self):
+        ec_pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        junk_pem = b"-----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtDQVFFQXNlY3JldA==\n-----END RSA PRIVATE KEY-----\n"
+        missing = os.path.join(tempfile.gettempdir(), "no-such-dir-switcher-test", "app.pem")
+        cases = [
+            ({"GITHUB_APP_ID": "my-app"}, "GITHUB_APP_ID"),
+            ({"GITHUB_APP_ID": ""}, "GITHUB_APP_ID"),
+            ({"GITHUB_APP_PRIVATE_KEY_B64": ""}, "GITHUB_APP_PRIVATE_KEY"),
+            ({"GITHUB_APP_PRIVATE_KEY_FILE": "/run/secrets/app.pem"}, "both"),
+            ({"GITHUB_APP_PRIVATE_KEY_B64": "not*base64!" + self.key_b64[:40]}, "not valid base64"),
+            ({"GITHUB_APP_PRIVATE_KEY_B64": self.pem.decode()}, "not valid base64"),
+            ({"GITHUB_APP_PRIVATE_KEY_B64": base64.b64encode(b"hello there").decode()}, "not a PEM private key"),
+            ({"GITHUB_APP_PRIVATE_KEY_B64": base64.b64encode(junk_pem).decode()}, "not a PEM private key"),
+            ({"GITHUB_APP_PRIVATE_KEY_B64": base64.b64encode(ec_pem).decode()}, "not an RSA private key"),
+            ({"GITHUB_APP_PRIVATE_KEY_B64": "", "GITHUB_APP_PRIVATE_KEY_FILE": missing}, "cannot read"),
+            ({"GITHUB_APP_INSTALLATION_ID_ACME": "abc"}, "GITHUB_APP_INSTALLATION_ID_ACME"),
         ]
-        for extra in bad:
-            with self.subTest(extra=extra), self.assertRaises(rs.ConfigError) as caught:
-                rs.load_config({**APP_ENV, **extra})
-            self.assertNotIn(FAKE_KEY_B64, str(caught.exception))
+        for extra, expected in cases:
+            with self.subTest(extra=sorted(extra)):
+                with self.assertRaises(rs.ConfigError) as caught:
+                    rs.load_config({**self.env, **extra})
+                message = str(caught.exception)
+                self.assertIn(expected, message)
+                for secret in [*self.secrets(), "TUlJRXBRSUJBQUtDQVFFQXNlY3JldA", self.key_b64[:40]]:
+                    self.assertNotIn(secret, message)
+
+    def test_config_repr_holds_no_key(self):
+        cfg = rs.load_config(self.env)
+        for secret in self.secrets():
+            self.assertNotIn(secret, repr(cfg))
 
 
-class AppAuthTests(unittest.TestCase):
-    def setUp(self):
-        self.gh = FakeGitHub()
-        self.gh.app_installations["acme"] = 42
-        self.now = NOON
-        self.cfg = rs.load_config(APP_ENV)
-        self.auth = rs.AppAuth(self.cfg.api, self.cfg.app, self.gh.transport, fake_signer, lambda: self.now)
+class AppAuthTests(AppBase):
+    def lookups(self):
+        return sum(1 for request in self.gh.requests if request == ("GET", "/orgs/acme/installation"))
 
-    def test_looks_up_the_installation_then_reuses_the_token(self):
-        self.assertEqual(self.auth.token("acme"), "inst-42-1")
-        self.assertEqual(self.auth.token("acme"), "inst-42-1")
-        self.assertEqual([r for r in self.gh.requests if "installation" in r[1]], [
-            ("GET", "/orgs/acme/installation"), ("POST", "/app/installations/42/access_tokens")])
+    def test_token_is_minted_once_and_reused_across_cycles(self):
+        self.gh.runners["acme"] = [("udooh-full", "online"), ("udooh-lite", "online")]
+        self.gh.add_repo("acme", "api")
+        self.cycles(3)
+        self.assertEqual(self.gh.tokens_issued, ["ghs_fake0001"])
+        self.assertEqual(self.lookups(), 1)
+        self.assertIn("Bearer ghs_fake0001", self.gh.tokens_seen)
+        self.assertEqual(self.gh.variables["acme/api"], {"RUNNER": "udooh-full"})
 
-    def test_renews_five_minutes_before_expiry_without_a_new_lookup(self):
-        self.auth.token("acme")
-        self.now = NOON + 3600 - 299                           # token expires at 13:00
-        self.assertEqual(self.auth.token("acme"), "inst-42-2")
-        self.assertEqual(sum(1 for r in self.gh.requests if r[1] == "/orgs/acme/installation"), 1)
+    def test_refreshes_only_when_under_five_minutes_to_expiry(self):
+        cfg, make_client = self.clients()
+        client = make_client("acme")
+        client.call("GET", "/orgs/acme/actions/runners")
+        self.clock = NOON + 3600 - 301                       # 5 min 1 s left: keep it
+        client.call("GET", "/orgs/acme/actions/runners")
+        self.assertEqual(len(self.gh.tokens_issued), 1)
+        self.clock = NOON + 3600 - 299                       # under 5 min left: mint a new one
+        client.call("GET", "/orgs/acme/actions/runners")
+        self.assertEqual(self.gh.tokens_issued, ["ghs_fake0001", "ghs_fake0002"])
+        self.assertEqual(self.lookups(), 1)                  # the installation id is cached
 
-    def test_jwt_names_the_app_and_lives_under_ten_minutes(self):
-        header, payload, signature = self.auth._jwt().split(".")
-        pad = lambda part: part + "=" * (-len(part) % 4)
-        self.assertEqual(json.loads(base64.urlsafe_b64decode(pad(header))), {"alg": "RS256", "typ": "JWT"})
-        claims = json.loads(base64.urlsafe_b64decode(pad(payload)))
-        self.assertEqual(claims["iss"], "12345")
-        self.assertEqual((claims["iat"], claims["exp"]), (int(NOON) - 60, int(NOON) + 540))
-        self.assertTrue(base64.urlsafe_b64decode(pad(signature)).startswith(b"sig:"))
+    def test_a_401_refreshes_once_and_retries_once(self):
+        cfg, make_client = self.clients()
+        client = make_client("acme")
+        client.call("GET", "/orgs/acme/actions/runners")
+        self.gh.rejected_tokens.add("ghs_fake0001")          # revoked on GitHub's side, not expired
+        status, _ = client.call("GET", "/orgs/acme/actions/runners")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.gh.tokens_issued, ["ghs_fake0001", "ghs_fake0002"])
 
-    def test_configured_installation_skips_the_lookup(self):
-        cfg = rs.load_config({**APP_ENV, "GITHUB_APP_INSTALLATION_ID_ACME": "42"})
-        auth = rs.AppAuth(cfg.api, cfg.app, self.gh.transport, fake_signer, lambda: self.now)
-        self.assertEqual(auth.token("acme"), "inst-42-1")
-        self.assertNotIn(("GET", "/orgs/acme/installation"), self.gh.requests)
+    def test_a_second_401_raises_after_exactly_one_refresh(self):
+        cfg, make_client = self.clients()
+        self.gh.reject_every_token = True
+        with self.assertRaises(rs.ApiError) as caught:
+            make_client("acme").call("GET", "/orgs/acme/actions/runners")
+        self.assertEqual(caught.exception.status, 401)
+        self.assertEqual(len(self.gh.tokens_issued), 2)
+        self.assertEqual(self.gh.requests.count(("GET", "/orgs/acme/actions/runners")), 2)
 
-    def test_not_installed_is_named(self):
-        self.gh.app_installations.clear()
-        with self.assertRaises(rs.AuthError) as caught:
-            self.auth.token("acme")
-        self.assertEqual(str(caught.exception), "the GitHub App 12345 is not installed on acme")
+    def test_a_plain_token_is_not_retried(self):
+        cfg, make_client = self.clients(ORGS="acme", GITHUB_TOKEN_ACME="tok-plain")
+        self.gh.rejected_tokens.add("tok-plain")
+        with self.assertRaises(rs.ApiError):
+            make_client("acme").call("GET", "/orgs/acme/actions/runners")
+        self.assertEqual(self.gh.requests.count(("GET", "/orgs/acme/actions/runners")), 1)
+        self.assertEqual(self.gh.tokens_issued, [])
 
-    def test_a_cycle_runs_on_the_app_and_a_missing_install_skips_only_that_org(self):
+    def test_org_token_overrides_the_app_for_that_org_only(self):
+        self.gh.runners["acme"] = [("udooh-full", "online"), ("udooh-lite", "online")]
+        self.gh.runners["udooh-org"] = [("udooh-full", "online"), ("udooh-lite", "online")]
+        self.gh.add_repo("acme", "api")
+        self.gh.add_repo("udooh-org", "site")
+        self.cycles(ORGS="acme,udooh-org", GITHUB_TOKEN_UDOOH_ORG="tok-own")
+        self.assertNotIn(("GET", "/orgs/udooh-org/installation"), self.gh.requests)
+        self.assertEqual(self.gh.tokens_seen - {f"Bearer {jwt}" for jwt in self.gh.jwts_seen},
+                         {"Bearer ghs_fake0001", "Bearer tok-own"})
+        self.assertEqual(self.gh.variables["udooh-org/site"], {"RUNNER": "udooh-full"})
+        self.assertEqual(self.gh.variables["acme/api"], {"RUNNER": "udooh-full"})
+
+    def test_installation_id_from_env_skips_the_lookup(self):
+        self.gh.app_installations["acme"] = 777
+        cfg, make_client = self.clients(GITHUB_APP_INSTALLATION_ID_ACME="777")
+        make_client("acme").call("GET", "/orgs/acme/actions/runners")
+        self.assertEqual(self.lookups(), 0)
+        self.assertIn(("POST", "/app/installations/777/access_tokens"), self.gh.requests)
+
+    def test_app_not_installed_skips_that_org_and_the_others_run(self):
         self.gh.runners["acme"] = [("udooh-full", "online"), ("udooh-lite", "online")]
         self.gh.add_repo("acme", "api")
         self.gh.add_repo("other", "site")
-        cfg = rs.load_config({**APP_ENV, "ORGS": "other,acme"})
-        auth = rs.AppAuth(cfg.api, cfg.app, self.gh.transport, fake_signer, lambda: self.now)
-        logs = []
-        rs.run_cycle(cfg, {}, lambda org: rs.GitHub(cfg.api, lambda: auth.token(org), self.gh.transport), TODAY, logs.append)
-        self.assertIn("other: skipped this cycle, the GitHub App 12345 is not installed on other", logs)
+        self.cycles(ORGS="other,acme")
+        self.assertIn("other: GitHub App not installed on this org", self.logs)
+        self.assertNotIn("other/site", self.gh.variables)
         self.assertEqual(self.gh.variables["acme/api"], {"RUNNER": "udooh-full"})
-        self.assertIn("Bearer inst-42-1", self.gh.tokens_seen)
-        self.assertFalse([line for line in logs if "inst-" in line or FAKE_KEY_B64 in line])
 
+    def test_the_jwt_is_signed_with_the_key_and_names_the_app(self):
+        cfg, make_client = self.clients()
+        make_client("acme").call("GET", "/orgs/acme/actions/runners")
+        self.assertTrue(self.gh.jwts_seen)                   # the fake verified at least one signature
+        claims = pyjwt.decode(self.gh.jwts_seen[0], self.gh.app_public_key, algorithms=["RS256"],
+                              options={"verify_exp": False, "verify_iat": False})
+        self.assertEqual(claims, {"iat": int(NOON) - 60, "exp": int(NOON) + 540, "iss": "12345"})
 
-@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
-class OpensslSignTests(unittest.TestCase):
-    def test_signature_verifies_and_the_key_file_is_removed(self):
+    def test_a_jwt_from_another_key_is_refused(self):
+        _, other_public = new_rsa_pem()
+        self.gh.app_public_key = other_public
+        self.gh.runners["acme"] = [("udooh-full", "online")]
+        self.cycles()
+        self.assertTrue(any(line.startswith("acme: skipped this cycle") and "401" in line for line in self.logs),
+                        self.logs)
+
+    def test_secrets_never_reach_logs_errors_or_state(self):
+        self.gh.runners["acme"] = [("udooh-full", "online"), ("udooh-lite", "online")]
+        self.gh.add_repo("acme", "api")
+        self.gh.add_repo("other", "site")
+        cfg, state = self.cycles(2, ORGS="other,acme", DRY_RUN="false")
+        errors = []
+        self.gh.reject_every_token = True
+        try:
+            rs.client_factory(cfg, self.gh.transport, lambda: self.clock)("acme").call("GET", "/orgs/acme/repos")
+        except rs.ApiError as error:
+            errors.append(str(error))
+        _, other_key = new_rsa_pem()
+        self.gh.app_public_key = other_key                    # make the App sign-in itself fail
+        try:
+            rs.client_factory(cfg, self.gh.transport, lambda: self.clock)("acme").call("GET", "/orgs/acme/repos")
+        except (rs.ApiError, rs.AuthError) as error:
+            errors.append(str(error))
         with tempfile.TemporaryDirectory() as folder:
-            key, pub = os.path.join(folder, "k.pem"), os.path.join(folder, "p.pem")
-            subprocess.run(["openssl", "genrsa", "-out", key, "2048"], check=True, capture_output=True)
-            subprocess.run(["openssl", "rsa", "-in", key, "-pubout", "-out", pub], check=True, capture_output=True)
-            before = set(os.listdir(tempfile.gettempdir()))
-            with open(key, "rb") as handle:
-                signature = rs.openssl_sign(handle.read(), b"header.payload")
-            self.assertEqual(set(os.listdir(tempfile.gettempdir())) - before, set())
-            sig_path = os.path.join(folder, "sig")
-            with open(sig_path, "wb") as handle:
-                handle.write(signature)
-            verify = subprocess.run(["openssl", "dgst", "-sha256", "-verify", pub, "-signature", sig_path],
-                                    input=b"header.payload", capture_output=True)
-            self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
-
-    def test_a_bad_key_gives_a_clear_error(self):
-        with self.assertRaises(rs.AuthError) as caught:
-            rs.openssl_sign(FAKE_KEY, b"data")
-        self.assertIn("could not sign", str(caught.exception))
+            path = os.path.join(folder, "state.json")
+            rs.save_state(path, state)
+            with open(path, encoding="utf-8") as handle:
+                saved = handle.read()
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(self.gh.jwts_seen and self.gh.tokens_issued)
+        haystack = "\n".join([*self.logs, *errors, saved])
+        for secret in self.secrets():
+            self.assertNotIn(secret, haystack)
 
 
 if __name__ == "__main__":

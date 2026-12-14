@@ -24,14 +24,34 @@ Rules that hold for every strategy:
 5. A job that is already queued does not move. Switching affects new jobs only.
 6. A hand edit on a repo that is not excluded is put back within `RECONCILE_EVERY_CYCLES` checks.
 
+## Credentials
+
+Preferred: a GitHub App. One switcher container serves every org the App is installed on.
+
+1. App permissions: organization "Self-hosted runners: Read"; repository "Variables: Read and write" and
+   "Metadata: Read". Optional: organization "Administration: Read", only for the Actions minutes line.
+   If the runners share the App, it has "Self-hosted runners: Read and write" instead.
+2. Install it on each org in `ORGS` with "All repositories".
+3. Set `GITHUB_APP_ID` and the key, either `GITHUB_APP_PRIVATE_KEY_B64` (base64 of the .pem, the same name the
+   runners use) or `GITHUB_APP_PRIVATE_KEY_FILE` (a path, for Docker secrets). Not both.
+4. Optional: `GITHUB_APP_INSTALLATION_ID_<ORG>`. Otherwise the installation is looked up once per org.
+
+How it signs in: it signs a short JWT (10 minutes) with the key, exchanges it for an installation token per org,
+and reuses that token until 5 minutes before it expires. If GitHub answers 401, it gets a new token once and
+retries once. The key, JWTs and tokens stay in memory; they are never logged or saved to `state.json`.
+
+Fallback: tokens, `GITHUB_TOKEN_<ORG>` per org or `GITHUB_TOKEN` for all. Per org, the first that is set wins:
+`GITHUB_TOKEN_<ORG>`, then the App, then `GITHUB_TOKEN`. That lets one org keep a token while the others use the App.
+
+In the log: the first lines say `credential GitHub App <id>` or `credential token` per org. An org the App is
+not installed on is skipped each check with `<org>: GitHub App not installed on this org`; the others carry on.
+A bad key setting stops the switcher at start with a `config error:` line that says what is wrong.
+
 ## Run it
 
-Credentials: a GitHub App of its own (preferred) or a token per org. See `.env.example` for both and the
-permissions they need. With the App, the log's first lines say `credential GitHub App <id>` per org, and an org
-the App is not installed on is skipped with `the GitHub App <id> is not installed on <org>`.
-
-1. Dry run first. With a token in the environment:
-   `ORGS=udooh-org GITHUB_TOKEN_UDOOH_ORG=... python3 runner_switch.py --once`
+1. Dry run first, locally if you like: `pip install -r requirements.txt`, then with the App
+   `ORGS=udooh-org GITHUB_APP_ID=... GITHUB_APP_PRIVATE_KEY_FILE=app.pem python3 runner_switch.py --once`,
+   or with a token `ORGS=udooh-org GITHUB_TOKEN_UDOOH_ORG=... python3 runner_switch.py --once`.
    It prints every change it would make and writes nothing.
 2. Deploy `docker-compose.yml` in Dokploy with the values from `.env.example`. It starts in dry-run mode.
 3. Read the log. When the plan looks right, set `DRY_RUN=false` and redeploy.
@@ -46,7 +66,8 @@ the App is not installed on is skipped with `the GitHub App <id> is not installe
 
 ## Tests
 
-`python3 -m unittest -v` from this folder. No network, no real clock.
+`pip install -r requirements.txt`, then `python3 -m unittest -v` from this folder. No network, no real clock.
+The App tests sign with a throwaway RSA key, and the fake GitHub verifies every signature.
 
 ## Not verified against real GitHub yet
 

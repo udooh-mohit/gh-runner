@@ -48,9 +48,10 @@ jobs, with the CPU and memory limits lowered and swap added.
 1. One credential per org that can manage self-hosted runners. Preferred: a GitHub App with the organization
    permission "Self-hosted runners: Read and write", installed on that org. Fallback: a fine-grained token
    with the same permission.
-2. For the switcher: a GitHub App installed on every managed org with "All repositories", with organization
-   "Self-hosted runners: Read" and "Administration: Read", and repository "Variables: Read and write".
-   Fallback: one fine-grained token per org with the same permissions.
+2. For the switcher: a GitHub App installed on every managed org with "All repositories". Permissions:
+   organization "Self-hosted runners: Read"; repository "Variables: Read and write" and "Metadata: Read".
+   Optional: organization "Administration: Read", only for the Actions minutes line. One switcher container
+   serves every org the App is installed on. Fallback: one fine-grained token per org with the same permissions.
 3. Current choice: one App for the runners and the switcher, in all orgs. Its permissions are the union:
    organization "Self-hosted runners: Read and write" and "Administration: Read", repository
    "Variables: Read and write". Trade-off: one leaked key can register runners and change repo variables in
@@ -128,8 +129,11 @@ jobs, with the CPU and memory limits lowered and swap added.
 6. Full and lite switch independently. If only the lite runner is down, only lite repos move.
 7. Drift correction. Every `RECONCILE_EVERY_CYCLES` checks it re-reads every repo and puts back any wrong value.
 8. Touches one variable only. Other repo variables are never read or changed.
-9. One token per org. A failure in one org is logged and the other orgs carry on.
-10. Logs every change with a UTC timestamp. Tokens never appear in logs.
+9. GitHub App sign-in, preferred: one App and one container for every org it is installed on. Installation
+   tokens are cached per org and renewed 5 minutes before they expire; a 401 gets one new token and one retry.
+   Per-org tokens remain as a fallback, and an org's own token wins over the App.
+10. A failure in one org is logged and the other orgs carry on. An org the App is not installed on is skipped.
+11. Logs every change with a UTC timestamp. The App key, JWTs and tokens never appear in logs or `state.json`.
 
 ## 6. How it works
 
@@ -212,7 +216,9 @@ Decision table:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `ORGS` | required | Orgs to manage, comma separated |
-| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_B64` | empty | The switcher's GitHub App, preferred |
+| `GITHUB_APP_ID` | empty | GitHub App ID, digits. Preferred credential |
+| `GITHUB_APP_PRIVATE_KEY_B64` | empty | App key: the .pem, base64 encoded. Same name the runners use |
+| `GITHUB_APP_PRIVATE_KEY_FILE` | empty | App key as a file path, for Docker secrets. Set this or `_B64`, not both |
 | `GITHUB_APP_INSTALLATION_ID_<ORG>` | looked up | Installation per org, optional |
 | `GITHUB_TOKEN_<ORG>` | none | Token per org, for example `GITHUB_TOKEN_UDOOH_ORG`. Used before the App |
 | `GITHUB_TOKEN` | none | Token for orgs without their own, only when no App is set |
@@ -299,7 +305,7 @@ Workflows and labels do not change. To force a CPU type while both are online, u
 | Compose files | `docker compose config` passed. Not deployed. |
 | Runner image | Not built on ARM64 or x86. |
 | Acceptance workflow | YAML parses. Not run. |
-| Switcher | 21 unit tests pass against a fake GitHub. Not run against real orgs. |
+| Switcher | 48 unit tests pass against a fake GitHub, including GitHub App sign-in checked with a real RSA signature. Token mode has run against `udooh-com`; App sign-in has not run against real GitHub yet. |
 
 Most likely to need a fix on first deploy:
 

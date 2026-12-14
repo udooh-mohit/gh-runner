@@ -338,7 +338,7 @@ class LogTests(Base):
         self.assertIn("acme/api: full repo, RUNNER=udooh-full (created)", self.logs)
         self.assertIn("acme/same: full repo, RUNNER=udooh-full (unchanged)", self.logs)
         self.assertIn("acme: strategy self-hosted-first, full online=True, lite online=True; "
-                      "2 repos: 1 changed, 1 already right, 0 waiting, 0 skipped", self.logs)
+                      "2 repos: 1 changed, 1 already right, 0 waiting, 0 skipped, 0 failed", self.logs)
 
     def test_a_pending_switch_away_from_the_runner_is_logged(self):
         self.gh.runners["acme"] = self.BOTH_ONLINE
@@ -357,7 +357,20 @@ class LogTests(Base):
         state = self.cycle(env)
         self.cycle(env, state)
         self.assertEqual(self.logs.count("acme/site: full repo, RUNNER=udooh-full (would create)"), 1)
-        self.assertTrue(self.logs[-1].endswith("0 to change, 1 already right, 0 waiting, 0 skipped"), self.logs[-1])
+        self.assertTrue(self.logs[-1].endswith("0 to change, 1 already right, 0 waiting, 0 skipped, 0 failed"), self.logs[-1])
+
+    def test_a_write_the_token_cannot_make_is_reported_not_claimed(self):
+        self.gh.runners["acme"] = self.BOTH_ONLINE
+        self.gh.add_repo("acme", "hidden")
+        self.gh.add_repo("acme", "site")
+        self.gh.fail["/repos/acme/hidden/actions/variables"] = 404   # what GitHub answers when the token cannot see it
+        state = self.cycle()
+        self.assertNotIn("acme/hidden: full repo, RUNNER=udooh-full (created)", self.logs)
+        self.assertIn("acme/hidden: could not set RUNNER=udooh-full, GitHub API POST /repos/acme/hidden/actions/variables "
+                      "returned 404 (the token cannot see this repo, or lacks 'Variables: Read and write' on it)", self.logs)
+        self.assertEqual(self.gh.variables["acme/site"], {"RUNNER": "udooh-full"})   # the next repo still gets done
+        self.assertNotIn("acme/hidden", state["repos"])                              # and the failed one is retried
+        self.assertTrue(self.logs[-1].endswith("1 changed, 0 already right, 0 waiting, 0 skipped, 1 failed"), self.logs[-1])
 
     def test_startup_lines_show_the_settings(self):
         cfg = rs.load_config({**BASE_ENV, "ORGS": "acme,udooh-org", "REPO_KINDS": "acme/site=lite,udooh-org/api=full"})

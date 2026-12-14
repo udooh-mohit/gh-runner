@@ -162,7 +162,8 @@ class GitHub:
         self.api, self._token, self._transport = api, token, transport
 
     def call(self, method: str, path: str, body=None):
-        """Returns (status, data). Raises ApiError on anything but 2xx and 404."""
+        """Returns (status, data). Raises ApiError on anything but 2xx, and 404 on a read.
+        A 404 on a write means the token cannot see the repo, so it is an error, never a success."""
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Accept": "application/vnd.github+json",
@@ -172,7 +173,7 @@ class GitHub:
         if body is not None:
             headers["Content-Type"] = "application/json"
         status, data = self._transport(method, f"{self.api}{path}", headers, body)
-        if status == 404 or 200 <= status < 300:
+        if 200 <= status < 300 or (status == 404 and method == "GET"):
             return status, data
         raise ApiError(status, method, path)
 
@@ -324,7 +325,7 @@ def run_org(cfg: Config, org: str, gh: GitHub, state: dict, today: dt.date, log,
 
     # List every repo when a decision was just made or changed, and on full checks.
     list_all = full_check or decided_now
-    counts = {"changed": 0, "unchanged": 0, "waiting": 0, "skipped": 0}
+    counts = {"changed": 0, "unchanged": 0, "waiting": 0, "skipped": 0, "failed": 0}
     for repo in gh.paged(f"/orgs/{org}/repos?type=all"):
         slug = str(repo.get("full_name", "")).lower()
         if not SLUG_RE.match(slug):
@@ -345,7 +346,14 @@ def run_org(cfg: Config, org: str, gh: GitHub, state: dict, today: dt.date, log,
         if not list_all and state["repos"].get(slug) == value:
             counts["unchanged"] += 1
             continue
-        result = upsert_variable(gh, slug, cfg.variable, value, cfg.dry_run)
+        try:
+            result = upsert_variable(gh, slug, cfg.variable, value, cfg.dry_run)
+        except ApiError as error:
+            counts["failed"] += 1
+            hint = " (the token cannot see this repo, or lacks 'Variables: Read and write' on it)" \
+                if error.status in (403, 404) else ""
+            log(f"{slug}: could not set {cfg.variable}={value}, {error}{hint}")
+            continue
         counts["unchanged" if result == "unchanged" else "changed"] += 1
         if result != "unchanged" or list_all:
             log(f"{slug}: {kind} repo, {cfg.variable}={value} ({result})")
@@ -354,7 +362,8 @@ def run_org(cfg: Config, org: str, gh: GitHub, state: dict, today: dt.date, log,
     total = sum(counts.values())
     log(f"{org}: strategy {strategy}, full online={online['full']}, lite online={online['lite']}; "
         f"{total} repos: {counts['changed']} {'to change' if cfg.dry_run else 'changed'}, "
-        f"{counts['unchanged']} already right, {counts['waiting']} waiting, {counts['skipped']} skipped")
+        f"{counts['unchanged']} already right, {counts['waiting']} waiting, {counts['skipped']} skipped, "
+        f"{counts['failed']} failed")
 
 
 def run_cycle(cfg: Config, state: dict, make_client, today: dt.date, log) -> None:

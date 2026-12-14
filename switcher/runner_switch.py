@@ -199,18 +199,51 @@ def runner_online(runners: list, label: str) -> bool:
 
 
 def minutes_used(gh: GitHub, org: str, today: dt.date):
-    """Actions minutes billed to the org this month, or None when GitHub will not say."""
+    """Returns (minutes, None) for Actions minutes billed to the org this month,
+    or (None, reason) when GitHub will not say."""
     try:
         status, data = gh.call("GET", f"/organizations/{org}/settings/billing/usage?year={today.year}&month={today.month}")
-    except ApiError:
-        return None
+    except ApiError as error:
+        return None, f"GitHub returned {error.status}"
     if status != 200 or not isinstance(data, dict):
-        return None
+        return None, f"GitHub returned {status}"
     total = 0.0
     for item in data.get("usageItems", []):
         if str(item.get("product", "")).lower() == "actions" and "minute" in str(item.get("unitType", "")).lower():
             total += float(item.get("quantity", 0) or 0)
-    return total
+    return total, None
+
+
+def minutes_message(cfg: Config, org: str, used, reason) -> str:
+    switch_at = cfg.included_minutes - cfg.minutes_reserve
+    if used is None:
+        hint = " (the token may need the organization permission 'Administration: Read')" \
+            if reason in ("GitHub returned 403", "GitHub returned 404") else ""
+        return f"{org}: could not read Actions minutes, {reason}{hint}; treating them as available"
+    if used < switch_at:
+        return (f"{org}: Actions minutes {used:g} of {cfg.included_minutes:g} used this month, "
+                f"{switch_at - used:g} left before the switch point ({switch_at:g})")
+    return (f"{org}: Actions minutes {used:g} of {cfg.included_minutes:g} used this month, "
+            f"past the switch point ({switch_at:g}): GitHub counts as out of minutes")
+
+
+def describe_config(cfg: Config) -> list:
+    """Startup lines: what each org will do, so the log shows the settings in force."""
+    lines = []
+    for org in cfg.orgs:
+        lite = sorted(slug for slug, kind in cfg.repo_kinds.items() if kind == "lite" and slug.startswith(f"{org.lower()}/"))
+        full = sorted(slug for slug, kind in cfg.repo_kinds.items() if kind == "full" and slug.startswith(f"{org.lower()}/"))
+        lines.append(
+            f"{org}: strategy {cfg.strategies[org]}; default kind {cfg.default_kind}; "
+            f"full repos get {cfg.labels['full']}, lite repos get {cfg.labels['lite']}, GitHub means {cfg.github_label}; "
+            f"listed lite: {', '.join(lite) or 'none'}; listed full: {', '.join(full) or 'none'}")
+    lines.append(f"switch after {cfg.flip_after} checks in a row agree, every {cfg.interval}s; "
+                 f"every repo is re-checked and listed every {cfg.reconcile_every} checks")
+    return lines
+
+
+def where(target) -> str:
+    return "the self-hosted runner" if target == "self" else "GitHub runners"
 
 
 def decide(strategy: str, online: bool, has_minutes) -> str:
@@ -261,49 +294,67 @@ def run_org(cfg: Config, org: str, gh: GitHub, state: dict, today: dt.date, log,
     runners = gh.paged(f"/orgs/{org}/actions/runners", key="runners") if "first" in strategy else []
     online = {kind: runner_online(runners, cfg.labels[kind]) for kind in KINDS}
 
+    # Minutes are read whenever the decision needs them, and on every full check (the first check
+    # after a start is one) so the log shows usage. They are logged on full checks and on any change.
     has_minutes = None
     needs_minutes = strategy == "github-first" or (strategy == "self-hosted-first" and not all(online.values()))
-    if needs_minutes:
-        used = minutes_used(gh, org, today)
-        if used is None:
-            log(f"{org}: could not read Actions minutes, treating them as available")
-        else:
+    if needs_minutes or full_check:
+        used, reason = minutes_used(gh, org, today)
+        if used is not None:
             has_minutes = used < cfg.included_minutes - cfg.minutes_reserve
+        status = "unknown" if used is None else ("available" if has_minutes else "spent")
+        minutes_state = state.setdefault("minutes", {})
+        if full_check or minutes_state.get(org) != status:
+            log(minutes_message(cfg, org, used, reason))
+        minutes_state[org] = status
 
-    targets = {}
+    targets, decided_now = {}, False
     for kind in KINDS:
         entry = state["targets"].setdefault(f"{org}/{kind}", {})
         before = entry.get("committed")
         after = settle(entry, decide(strategy, online[kind], has_minutes), cfg.flip_after)
         targets[kind] = after
         if after != before:
-            log(f"{org}: {kind} repos now use {'the self-hosted runner' if after == 'self' else 'GitHub runners'}")
+            decided_now = True
+            log(f"{org}: {kind} repos now use {where(after)}")
+        elif entry.get("count", 0) and entry.get("pending") != after:
+            waiting = "repos are left alone until then" if after is None else f"they stay on {where(after)} until then"
+            log(f"{org}: {kind} repos: {entry['count']} of {cfg.flip_after} checks in a row say {where(entry['pending'])}, "
+                f"{waiting}")
 
-    changed = skipped = 0
+    # List every repo when a decision was just made or changed, and on full checks.
+    list_all = full_check or decided_now
+    counts = {"changed": 0, "unchanged": 0, "waiting": 0, "skipped": 0}
     for repo in gh.paged(f"/orgs/{org}/repos?type=all"):
         slug = str(repo.get("full_name", "")).lower()
         if not SLUG_RE.match(slug):
             continue
         if slug in cfg.exclude or repo.get("archived") or repo.get("disabled"):
-            skipped += 1
-            if full_check:
+            counts["skipped"] += 1
+            if list_all:
                 log(f"{slug}: skipped ({'excluded' if slug in cfg.exclude else 'archived or disabled'})")
             continue
         kind = cfg.repo_kinds.get(slug, cfg.default_kind)
         target = targets[kind]
         if target is None:
-            continue  # not enough checks yet to commit to a runner
+            counts["waiting"] += 1
+            if list_all:
+                log(f"{slug}: {kind} repo, waiting until {cfg.flip_after} checks agree")
+            continue
         value = cfg.labels[kind] if target == "self" else cfg.github_label
-        if not full_check and state["repos"].get(slug) == value:
+        if not list_all and state["repos"].get(slug) == value:
+            counts["unchanged"] += 1
             continue
         result = upsert_variable(gh, slug, cfg.variable, value, cfg.dry_run)
-        if result != "unchanged":
-            changed += 1
-            log(f"{slug}: {cfg.variable}={value} ({result})")
-        if not cfg.dry_run:
-            state["repos"][slug] = value
-    log(f"{org}: strategy {strategy}, full online={online['full']}, lite online={online['lite']}, "
-        f"{changed} changed, {skipped} skipped")
+        counts["unchanged" if result == "unchanged" else "changed"] += 1
+        if result != "unchanged" or list_all:
+            log(f"{slug}: {kind} repo, {cfg.variable}={value} ({result})")
+        # In a dry run the state lives only in memory, so this just stops the plan repeating every check.
+        state["repos"][slug] = value
+    total = sum(counts.values())
+    log(f"{org}: strategy {strategy}, full online={online['full']}, lite online={online['lite']}; "
+        f"{total} repos: {counts['changed']} {'to change' if cfg.dry_run else 'changed'}, "
+        f"{counts['unchanged']} already right, {counts['waiting']} waiting, {counts['skipped']} skipped")
 
 
 def run_cycle(cfg: Config, state: dict, make_client, today: dt.date, log) -> None:
@@ -355,7 +406,11 @@ def main(argv=None) -> int:
 
     log(f"mode: {'DRY RUN, nothing is written' if cfg.dry_run else 'LIVE'}; orgs: {', '.join(cfg.orgs)}; "
         f"excluded: {', '.join(sorted(cfg.exclude)) or 'none'}")
+    for line in describe_config(cfg):
+        log(line)
     state = {} if cfg.dry_run else load_state(cfg.state_file)
+    # A restart is the moment someone reads the log, so its first check lists every repo and the minutes.
+    state["cycle"] = 0
     while True:
         today = dt.datetime.now(dt.timezone.utc).date()
         run_cycle(cfg, state, lambda org: GitHub(cfg.api, cfg.tokens[org]), today, log)

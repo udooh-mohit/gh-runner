@@ -32,6 +32,14 @@ Rules that hold for every strategy:
 2. Deploy `docker-compose.yml` in Dokploy with the values from `.env.example`. It starts in dry-run mode.
 3. Read the log. When the plan looks right, set `DRY_RUN=false` and redeploy.
 
+## What the log shows
+
+1. At start: the settings for each org, then the Actions minutes used out of those included, or why they could not be read.
+2. Until `FLIP_AFTER_CHECKS` checks agree: progress lines, and every repo marked as waiting.
+3. When a decision is made or changes, and every `RECONCILE_EVERY_CYCLES` checks: every repo with its kind, value and
+   result (`created`, `updated from ...`, `unchanged`, or `would ...` in a dry run).
+4. Otherwise: only changes, plus one summary line per org per check. A restart always lists everything again.
+
 ## Tests
 
 `python3 -m unittest -v` from this folder. No network, no real clock.
@@ -39,6 +47,7 @@ Rules that hold for every strategy:
 ## Not verified against real GitHub yet
 
 1. Reading Actions minutes uses the billing usage API. It is unconfirmed whether a free org exposes it and which
-   token permission it needs. If the call fails, the script logs it and treats minutes as available,
-   so `github-first` never switches. `self-hosted-first` does not depend on it for its main path.
+   token permission it needs; organization "Administration: Read" is the likely one. If the call fails, the log
+   names the HTTP status and the script treats minutes as available, so `github-first` never switches.
+   `self-hosted-first` does not depend on it for its main path.
 2. The usage figure is a sum of billed Actions minutes for the month. Treat it as an estimate.

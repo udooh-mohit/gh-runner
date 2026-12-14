@@ -195,10 +195,9 @@ class CycleTests(Base):
     def test_dry_run_writes_nothing(self):
         self.gh.runners["acme"] = [("udooh-full", "online"), ("udooh-lite", "online")]
         self.gh.add_repo("acme", "site")
-        state = self.cycle({"DRY_RUN": "true"})
+        self.cycle({"DRY_RUN": "true"})
         self.assertEqual(self.gh.writes(), [])
-        self.assertEqual(state["repos"], {})
-        self.assertIn("acme/site: RUNNER=udooh-full (would create)", self.logs)
+        self.assertIn("acme/site: full repo, RUNNER=udooh-full (would create)", self.logs)
 
     def test_falls_back_to_github_when_runner_is_offline(self):
         self.gh.runners["acme"] = [("udooh-full", "offline"), ("udooh-lite", "online")]
@@ -261,7 +260,8 @@ class CycleTests(Base):
         self.gh.usage["acme"] = 403
         self.cycle({"RUNNER_STRATEGY": "github-first"})
         self.assertEqual(self.gh.variables["acme/api"]["RUNNER"], "ubuntu-latest")
-        self.assertIn("acme: could not read Actions minutes, treating them as available", self.logs)
+        self.assertIn("acme: could not read Actions minutes, GitHub returned 403 (the token may need the organization "
+                      "permission 'Administration: Read'); treating them as available", self.logs)
 
     def test_billing_month_comes_from_the_given_date(self):
         self.gh.add_repo("acme", "api")
@@ -289,6 +289,85 @@ class CycleTests(Base):
             self.gh.add_repo("acme", f"r{index}")
         self.cycle({"RUNNER_STRATEGY": "github-only"})
         self.assertEqual(len(self.gh.variables), 205)
+
+
+class LogTests(Base):
+    BOTH_ONLINE = [("udooh-full", "online"), ("udooh-lite", "online")]
+
+    def test_first_check_logs_minutes_even_when_the_decision_does_not_need_them(self):
+        self.gh.runners["acme"] = self.BOTH_ONLINE
+        self.gh.usage["acme"] = [{"product": "Actions", "unitType": "Minutes", "quantity": 1234}]
+        self.cycle()
+        self.assertIn("acme: Actions minutes 1234 of 2000 used this month, 666 left before the switch point (1900)",
+                      self.logs)
+
+    def test_spent_minutes_are_named(self):
+        self.gh.runners["acme"] = self.BOTH_ONLINE
+        self.gh.usage["acme"] = [{"product": "Actions", "unitType": "Minutes", "quantity": 1950.5}]
+        self.cycle()
+        self.assertIn("acme: Actions minutes 1950.5 of 2000 used this month, past the switch point (1900): "
+                      "GitHub counts as out of minutes", self.logs)
+
+    def test_minutes_are_logged_on_full_checks_and_changes_only(self):
+        self.gh.runners["acme"] = [("udooh-full", "online")]   # lite offline, so minutes are read every check
+        self.gh.usage["acme"] = [{"product": "Actions", "unitType": "Minutes", "quantity": 100}]
+        env = {"RECONCILE_EVERY_CYCLES": "10"}
+        state = self.cycle(env)
+        state = self.cycle(env, state)
+        state = self.cycle(env, state)
+        self.assertEqual(len([line for line in self.logs if "Actions minutes" in line]), 1)
+        self.gh.usage["acme"] = [{"product": "Actions", "unitType": "Minutes", "quantity": 1999}]
+        self.cycle(env, state)
+        self.assertEqual(len([line for line in self.logs if "Actions minutes" in line]), 2)
+
+    def test_waiting_checks_and_repos_are_logged_then_every_repo_is_listed(self):
+        self.gh.runners["acme"] = self.BOTH_ONLINE
+        self.gh.add_repo("acme", "api")
+        self.gh.add_repo("acme", "same")
+        self.gh.variables["acme/same"] = {"RUNNER": "udooh-full"}
+        env = {"FLIP_AFTER_CHECKS": "3"}
+        state = self.cycle(env)
+        self.assertIn("acme: full repos: 1 of 3 checks in a row say the self-hosted runner, repos are left alone until then",
+                      self.logs)
+        self.assertIn("acme/api: full repo, waiting until 3 checks agree", self.logs)
+        state = self.cycle(env, state)
+        self.assertIn("acme: full repos: 2 of 3 checks in a row say the self-hosted runner, repos are left alone until then",
+                      self.logs)
+        self.cycle(env, state)
+        self.assertIn("acme: full repos now use the self-hosted runner", self.logs)
+        self.assertIn("acme/api: full repo, RUNNER=udooh-full (created)", self.logs)
+        self.assertIn("acme/same: full repo, RUNNER=udooh-full (unchanged)", self.logs)
+        self.assertIn("acme: strategy self-hosted-first, full online=True, lite online=True; "
+                      "2 repos: 1 changed, 1 already right, 0 waiting, 0 skipped", self.logs)
+
+    def test_a_pending_switch_away_from_the_runner_is_logged(self):
+        self.gh.runners["acme"] = self.BOTH_ONLINE
+        self.gh.add_repo("acme", "api")
+        env = {"FLIP_AFTER_CHECKS": "3"}
+        state = {"targets": {"acme/full": {"committed": "self"}, "acme/lite": {"committed": "self"}}, "cycle": 1}
+        self.gh.runners["acme"] = [("udooh-lite", "online")]
+        self.cycle(env, state)
+        self.assertIn("acme: full repos: 1 of 3 checks in a row say GitHub runners, "
+                      "they stay on the self-hosted runner until then", self.logs)
+
+    def test_dry_run_plan_is_not_repeated_every_check(self):
+        self.gh.runners["acme"] = self.BOTH_ONLINE
+        self.gh.add_repo("acme", "site")
+        env = {"DRY_RUN": "true", "RECONCILE_EVERY_CYCLES": "10"}
+        state = self.cycle(env)
+        self.cycle(env, state)
+        self.assertEqual(self.logs.count("acme/site: full repo, RUNNER=udooh-full (would create)"), 1)
+        self.assertTrue(self.logs[-1].endswith("0 to change, 1 already right, 0 waiting, 0 skipped"), self.logs[-1])
+
+    def test_startup_lines_show_the_settings(self):
+        cfg = rs.load_config({**BASE_ENV, "ORGS": "acme,udooh-org", "REPO_KINDS": "acme/site=lite,udooh-org/api=full"})
+        lines = rs.describe_config(cfg)
+        self.assertEqual(lines[0], "acme: strategy self-hosted-first; default kind full; full repos get udooh-full, "
+                                   "lite repos get udooh-lite, GitHub means ubuntu-latest; "
+                                   "listed lite: acme/site; listed full: none")
+        self.assertIn("listed full: udooh-org/api", lines[1])
+        self.assertEqual(lines[2], "switch after 1 checks in a row agree, every 120s; "
+                                   "every repo is re-checked and listed every 30 checks")
 
 
 if __name__ == "__main__":

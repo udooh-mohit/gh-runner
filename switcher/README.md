@@ -26,6 +26,10 @@ Rules that hold for every strategy:
 
 ## Run it
 
+Credentials: a GitHub App of its own (preferred) or a token per org. See `.env.example` for both and the
+permissions they need. With the App, the log's first lines say `credential GitHub App <id>` per org, and an org
+the App is not installed on is skipped with `the GitHub App <id> is not installed on <org>`.
+
 1. Dry run first. With a token in the environment:
    `ORGS=udooh-org GITHUB_TOKEN_UDOOH_ORG=... python3 runner_switch.py --once`
    It prints every change it would make and writes nothing.

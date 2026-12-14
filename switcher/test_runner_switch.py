@@ -2,8 +2,14 @@
 
 No network and no wall clock: GitHub is a fake, the date is pinned.
 """
+import base64
 import datetime as dt
+import json
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 import runner_switch as rs
@@ -23,6 +29,8 @@ class FakeGitHub:
         self.fail = {}         # path prefix -> status
         self.requests = []
         self.tokens_seen = set()
+        self.app_installations = {}   # org -> installation id the fake App is installed with
+        self.tokens_issued = 0
 
     def add_repo(self, org, name, **extra):
         self.repos.setdefault(org, []).append({"full_name": f"{org}/{name}", **extra})
@@ -34,6 +42,18 @@ class FakeGitHub:
         for prefix, status in self.fail.items():
             if path.startswith(prefix):
                 return status, None
+        match = re.match(r"^/orgs/([^/]+)/installation$", path)
+        if match:
+            assert headers["Authorization"].count(".") == 2, "installation lookup must use the App JWT"
+            installation = self.app_installations.get(match[1])
+            return (200, {"id": installation}) if installation else (404, None)
+        match = re.match(r"^/app/installations/(\d+)/access_tokens$", path)
+        if match and method == "POST":
+            assert headers["Authorization"].count(".") == 2, "token exchange must use the App JWT"
+            if int(match[1]) not in self.app_installations.values():
+                return 404, None
+            self.tokens_issued += 1
+            return 201, {"token": f"inst-{match[1]}-{self.tokens_issued}", "expires_at": "2026-12-14T13:00:00Z"}
         page = int((re.search(r"[?&]page=(\d+)", path) or [0, 1])[1])
         window = slice((page - 1) * 100, page * 100)
 
@@ -375,12 +395,134 @@ class LogTests(Base):
     def test_startup_lines_show_the_settings(self):
         cfg = rs.load_config({**BASE_ENV, "ORGS": "acme,udooh-org", "REPO_KINDS": "acme/site=lite,udooh-org/api=full"})
         lines = rs.describe_config(cfg)
-        self.assertEqual(lines[0], "acme: strategy self-hosted-first; default kind full; full repos get udooh-full, "
+        self.assertEqual(lines[0], "acme: credential token; strategy self-hosted-first; default kind full; full repos get udooh-full, "
                                    "lite repos get udooh-lite, GitHub means ubuntu-latest; "
                                    "listed lite: acme/site; listed full: none")
         self.assertIn("listed full: udooh-org/api", lines[1])
         self.assertEqual(lines[2], "switch after 1 checks in a row agree, every 120s; "
                                    "every repo is re-checked and listed every 30 checks")
+
+
+FAKE_KEY = b"-----BEGIN RSA PRIVATE KEY-----\nnot-a-real-key\n-----END RSA PRIVATE KEY-----\n"
+FAKE_KEY_B64 = base64.b64encode(FAKE_KEY).decode()
+APP_ENV = {"ORGS": "acme", "GITHUB_APP_ID": "12345", "GITHUB_APP_PRIVATE_KEY_B64": FAKE_KEY_B64,
+           "DRY_RUN": "false", "FLIP_AFTER_CHECKS": "1"}
+NOON = dt.datetime(2026, 12, 14, 12, 0, tzinfo=dt.timezone.utc).timestamp()
+
+
+def fake_signer(key, data):
+    assert key == FAKE_KEY
+    return b"sig:" + data[-8:]
+
+
+class AppConfigTests(unittest.TestCase):
+    def test_app_is_used_when_set(self):
+        cfg = rs.load_config(APP_ENV)
+        self.assertEqual(cfg.tokens, {"acme": None})
+        self.assertEqual((cfg.app.app_id, cfg.app.key, cfg.app.installations), ("12345", FAKE_KEY, {"acme": None}))
+        self.assertEqual(rs.credential(cfg, "acme"), "GitHub App 12345")
+
+    def test_org_token_beats_app_and_app_beats_shared_token(self):
+        cfg = rs.load_config({**APP_ENV, "ORGS": "acme,udooh-org", "GITHUB_TOKEN": "shared", "GITHUB_TOKEN_UDOOH_ORG": "own"})
+        self.assertEqual(cfg.tokens, {"acme": None, "udooh-org": "own"})
+
+    def test_installation_id_per_org(self):
+        cfg = rs.load_config({**APP_ENV, "GITHUB_APP_INSTALLATION_ID_ACME": "777"})
+        self.assertEqual(cfg.app.installations, {"acme": "777"})
+        self.assertEqual(rs.credential(cfg, "acme"), "GitHub App 12345 (installation 777)")
+
+    def test_rejects_bad_app_settings(self):
+        bad = [
+            {"GITHUB_APP_PRIVATE_KEY_B64": ""},                       # id without key
+            {"GITHUB_APP_ID": ""},                                    # key without id
+            {"GITHUB_APP_ID": "my-app"},
+            {"GITHUB_APP_PRIVATE_KEY_B64": "not base64!"},
+            {"GITHUB_APP_PRIVATE_KEY_B64": base64.b64encode(b"hello").decode()},
+            {"GITHUB_APP_INSTALLATION_ID_ACME": "abc"},
+        ]
+        for extra in bad:
+            with self.subTest(extra=extra), self.assertRaises(rs.ConfigError) as caught:
+                rs.load_config({**APP_ENV, **extra})
+            self.assertNotIn(FAKE_KEY_B64, str(caught.exception))
+
+
+class AppAuthTests(unittest.TestCase):
+    def setUp(self):
+        self.gh = FakeGitHub()
+        self.gh.app_installations["acme"] = 42
+        self.now = NOON
+        self.cfg = rs.load_config(APP_ENV)
+        self.auth = rs.AppAuth(self.cfg.api, self.cfg.app, self.gh.transport, fake_signer, lambda: self.now)
+
+    def test_looks_up_the_installation_then_reuses_the_token(self):
+        self.assertEqual(self.auth.token("acme"), "inst-42-1")
+        self.assertEqual(self.auth.token("acme"), "inst-42-1")
+        self.assertEqual([r for r in self.gh.requests if "installation" in r[1]], [
+            ("GET", "/orgs/acme/installation"), ("POST", "/app/installations/42/access_tokens")])
+
+    def test_renews_five_minutes_before_expiry_without_a_new_lookup(self):
+        self.auth.token("acme")
+        self.now = NOON + 3600 - 299                           # token expires at 13:00
+        self.assertEqual(self.auth.token("acme"), "inst-42-2")
+        self.assertEqual(sum(1 for r in self.gh.requests if r[1] == "/orgs/acme/installation"), 1)
+
+    def test_jwt_names_the_app_and_lives_under_ten_minutes(self):
+        header, payload, signature = self.auth._jwt().split(".")
+        pad = lambda part: part + "=" * (-len(part) % 4)
+        self.assertEqual(json.loads(base64.urlsafe_b64decode(pad(header))), {"alg": "RS256", "typ": "JWT"})
+        claims = json.loads(base64.urlsafe_b64decode(pad(payload)))
+        self.assertEqual(claims["iss"], "12345")
+        self.assertEqual((claims["iat"], claims["exp"]), (int(NOON) - 60, int(NOON) + 540))
+        self.assertTrue(base64.urlsafe_b64decode(pad(signature)).startswith(b"sig:"))
+
+    def test_configured_installation_skips_the_lookup(self):
+        cfg = rs.load_config({**APP_ENV, "GITHUB_APP_INSTALLATION_ID_ACME": "42"})
+        auth = rs.AppAuth(cfg.api, cfg.app, self.gh.transport, fake_signer, lambda: self.now)
+        self.assertEqual(auth.token("acme"), "inst-42-1")
+        self.assertNotIn(("GET", "/orgs/acme/installation"), self.gh.requests)
+
+    def test_not_installed_is_named(self):
+        self.gh.app_installations.clear()
+        with self.assertRaises(rs.AuthError) as caught:
+            self.auth.token("acme")
+        self.assertEqual(str(caught.exception), "the GitHub App 12345 is not installed on acme")
+
+    def test_a_cycle_runs_on_the_app_and_a_missing_install_skips_only_that_org(self):
+        self.gh.runners["acme"] = [("udooh-full", "online"), ("udooh-lite", "online")]
+        self.gh.add_repo("acme", "api")
+        self.gh.add_repo("other", "site")
+        cfg = rs.load_config({**APP_ENV, "ORGS": "other,acme"})
+        auth = rs.AppAuth(cfg.api, cfg.app, self.gh.transport, fake_signer, lambda: self.now)
+        logs = []
+        rs.run_cycle(cfg, {}, lambda org: rs.GitHub(cfg.api, lambda: auth.token(org), self.gh.transport), TODAY, logs.append)
+        self.assertIn("other: skipped this cycle, the GitHub App 12345 is not installed on other", logs)
+        self.assertEqual(self.gh.variables["acme/api"], {"RUNNER": "udooh-full"})
+        self.assertIn("Bearer inst-42-1", self.gh.tokens_seen)
+        self.assertFalse([line for line in logs if "inst-" in line or FAKE_KEY_B64 in line])
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
+class OpensslSignTests(unittest.TestCase):
+    def test_signature_verifies_and_the_key_file_is_removed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            key, pub = os.path.join(folder, "k.pem"), os.path.join(folder, "p.pem")
+            subprocess.run(["openssl", "genrsa", "-out", key, "2048"], check=True, capture_output=True)
+            subprocess.run(["openssl", "rsa", "-in", key, "-pubout", "-out", pub], check=True, capture_output=True)
+            before = set(os.listdir(tempfile.gettempdir()))
+            with open(key, "rb") as handle:
+                signature = rs.openssl_sign(handle.read(), b"header.payload")
+            self.assertEqual(set(os.listdir(tempfile.gettempdir())) - before, set())
+            sig_path = os.path.join(folder, "sig")
+            with open(sig_path, "wb") as handle:
+                handle.write(signature)
+            verify = subprocess.run(["openssl", "dgst", "-sha256", "-verify", pub, "-signature", sig_path],
+                                    input=b"header.payload", capture_output=True)
+            self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+
+    def test_a_bad_key_gives_a_clear_error(self):
+        with self.assertRaises(rs.AuthError) as caught:
+            rs.openssl_sign(FAKE_KEY, b"data")
+        self.assertIn("could not sign", str(caught.exception))
 
 
 if __name__ == "__main__":

@@ -48,10 +48,15 @@ jobs, with the CPU and memory limits lowered and swap added.
 1. One credential per org that can manage self-hosted runners. Preferred: a GitHub App with the organization
    permission "Self-hosted runners: Read and write", installed on that org. Fallback: a fine-grained token
    with the same permission.
-2. For the switcher, one token per org with organization "Self-hosted runners: Read" and repository
-   "Variables: Read and write" plus "Metadata: Read" on all repos.
-3. Org setting: workflows from fork pull requests must not run on these runners.
-4. Credentials go only into Dokploy's environment. Never into a repo, an issue or a chat.
+2. For the switcher: a GitHub App installed on every managed org with "All repositories", with organization
+   "Self-hosted runners: Read" and "Administration: Read", and repository "Variables: Read and write".
+   Fallback: one fine-grained token per org with the same permissions.
+3. Current choice: one App for the runners and the switcher, in all orgs. Its permissions are the union:
+   organization "Self-hosted runners: Read and write" and "Administration: Read", repository
+   "Variables: Read and write". Trade-off: one leaked key can register runners and change repo variables in
+   every org. Splitting it into two Apps later only needs new environment values, no code change.
+4. Org setting: workflows from fork pull requests must not run on these runners.
+5. Credentials go only into Dokploy's environment. Never into a repo, an issue or a chat.
 
 ### 3.3 Free plan limits that shape the design
 
@@ -207,8 +212,10 @@ Decision table:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `ORGS` | required | Orgs to manage, comma separated |
-| `GITHUB_TOKEN_<ORG>` | none | Token per org, for example `GITHUB_TOKEN_UDOOH_ORG` |
-| `GITHUB_TOKEN` | none | Fallback for orgs without their own token |
+| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_B64` | empty | The switcher's GitHub App, preferred |
+| `GITHUB_APP_INSTALLATION_ID_<ORG>` | looked up | Installation per org, optional |
+| `GITHUB_TOKEN_<ORG>` | none | Token per org, for example `GITHUB_TOKEN_UDOOH_ORG`. Used before the App |
+| `GITHUB_TOKEN` | none | Token for orgs without their own, only when no App is set |
 | `RUNNER_STRATEGY` | `self-hosted-first` | Default strategy |
 | `RUNNER_STRATEGY_<ORG>` | empty | Strategy for one org |
 | `DEFAULT_KIND` | `full` | Size for repos not in `REPO_KINDS` |

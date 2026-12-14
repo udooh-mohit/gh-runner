@@ -308,7 +308,7 @@ class CycleTests(Base):
         self.gh.usage["acme"] = 403
         self.cycle({"RUNNER_STRATEGY": "github-first"})
         self.assertEqual(self.gh.variables["acme/api"]["RUNNER"], "ubuntu-latest")
-        self.assertIn("acme: could not read Actions minutes, GitHub returned 403 (the token may need the organization "
+        self.assertIn("WARNING: acme: could not read Actions minutes, GitHub returned 403 (the token may need the organization "
                       "permission 'Administration: Read'); treating them as available", self.logs)
 
     def test_billing_month_comes_from_the_given_date(self):
@@ -322,7 +322,7 @@ class CycleTests(Base):
         self.gh.add_repo("acme", "api")
         self.cycle({"ORGS": "broken,acme"})
         self.assertEqual(self.gh.variables["acme/api"]["RUNNER"], "udooh-full")
-        self.assertTrue(any(line.startswith("broken: skipped this cycle") for line in self.logs))
+        self.assertTrue(any(line.startswith("ERROR: broken: skipped this cycle") for line in self.logs))
 
     def test_each_org_uses_its_own_token_and_tokens_are_not_logged(self):
         self.gh.add_repo("acme", "api")
@@ -386,7 +386,7 @@ class LogTests(Base):
         self.assertIn("acme/api: full repo, RUNNER=udooh-full (created)", self.logs)
         self.assertIn("acme/same: full repo, RUNNER=udooh-full (unchanged)", self.logs)
         self.assertIn("acme: strategy self-hosted-first, full online=True, lite online=True; "
-                      "2 repos: 1 changed, 1 already right, 0 waiting, 0 skipped, 0 failed", self.logs)
+                      "2 repos: 1 changed, 1 already right, 0 waiting, 0 skipped", self.logs)
 
     def test_a_pending_switch_away_from_the_runner_is_logged(self):
         self.gh.runners["acme"] = self.BOTH_ONLINE
@@ -405,7 +405,7 @@ class LogTests(Base):
         state = self.cycle(env)
         self.cycle(env, state)
         self.assertEqual(self.logs.count("acme/site: full repo, RUNNER=udooh-full (would create)"), 1)
-        self.assertTrue(self.logs[-1].endswith("0 to change, 1 already right, 0 waiting, 0 skipped, 0 failed"), self.logs[-1])
+        self.assertTrue(self.logs[-1].endswith("0 to change, 1 already right, 0 waiting, 0 skipped"), self.logs[-1])
 
     def test_a_write_the_token_cannot_make_is_reported_not_claimed(self):
         self.gh.runners["acme"] = self.BOTH_ONLINE
@@ -414,11 +414,43 @@ class LogTests(Base):
         self.gh.fail["/repos/acme/hidden/actions/variables"] = 404   # what GitHub answers when the token cannot see it
         state = self.cycle()
         self.assertNotIn("acme/hidden: full repo, RUNNER=udooh-full (created)", self.logs)
-        self.assertIn("acme/hidden: could not set RUNNER=udooh-full, GitHub API POST /repos/acme/hidden/actions/variables "
+        self.assertIn("ERROR: acme/hidden: could not set RUNNER=udooh-full, GitHub API POST /repos/acme/hidden/actions/variables "
                       "returned 404 (the token cannot see this repo, or lacks 'Variables: Read and write' on it)", self.logs)
         self.assertEqual(self.gh.variables["acme/site"], {"RUNNER": "udooh-full"})   # the next repo still gets done
         self.assertNotIn("acme/hidden", state["repos"])                              # and the failed one is retried
         self.assertTrue(self.logs[-1].endswith("1 changed, 0 already right, 0 waiting, 0 skipped, 1 failed"), self.logs[-1])
+
+    def test_a_clean_run_has_no_words_log_viewers_flag_as_problems(self):
+        # Dokploy and similar viewers colour a line red or orange when it contains words like these,
+        # so a run where nothing went wrong must not contain them anywhere.
+        flagged = re.compile(r"\b(error|err|fail\w*|exception|fatal|critical|panic|warn\w*)\b", re.IGNORECASE)
+        self.gh.runners["acme"] = self.BOTH_ONLINE
+        self.gh.usage["acme"] = [{"product": "Actions", "unitType": "Minutes", "quantity": 1999}]
+        self.gh.add_repo("acme", "api")
+        self.gh.add_repo("acme", "same")
+        self.gh.add_repo("acme", "manual")
+        self.gh.add_repo("acme", "old", archived=True)
+        self.gh.variables["acme/same"] = {"RUNNER": "udooh-full"}
+        env = {"FLIP_AFTER_CHECKS": "3", "EXCLUDE_REPOS": "acme/manual", "REPO_KINDS": "acme/api=lite"}
+        cfg = rs.load_config({**BASE_ENV, **env})
+        lines = list(rs.describe_config(cfg))
+        state = self.cycle(env)
+        for _ in range(3):
+            state = self.cycle(env, state)
+        lines += self.logs
+        self.assertTrue(any("now use" in line for line in lines))           # the run did reach a decision
+        self.assertEqual([line for line in lines if flagged.search(line)], [])
+
+    def test_problems_start_with_error(self):
+        self.gh.runners["acme"] = self.BOTH_ONLINE
+        self.gh.add_repo("acme", "hidden")
+        self.gh.fail["/repos/acme/hidden/actions/variables"] = 404
+        self.gh.fail["/orgs/broken/"] = 403
+        self.cycle({"ORGS": "broken,acme"})
+        problems = [line for line in self.logs if "could not set" in line or "skipped this cycle" in line]
+        self.assertEqual(len(problems), 2, self.logs)
+        self.assertTrue(all(line.startswith("ERROR: ") for line in problems), problems)
+        self.assertTrue(self.logs[-1].endswith(", 1 failed"), self.logs[-1])
 
     def test_startup_lines_show_the_settings(self):
         cfg = rs.load_config({**BASE_ENV, "ORGS": "acme,udooh-org", "REPO_KINDS": "acme/site=lite,udooh-org/api=full"})
@@ -615,7 +647,7 @@ class AppAuthTests(AppBase):
         self.gh.add_repo("acme", "api")
         self.gh.add_repo("other", "site")
         self.cycles(ORGS="other,acme")
-        self.assertIn("other: GitHub App not installed on this org", self.logs)
+        self.assertIn("ERROR: other: GitHub App not installed on this org", self.logs)
         self.assertNotIn("other/site", self.gh.variables)
         self.assertEqual(self.gh.variables["acme/api"], {"RUNNER": "udooh-full"})
 
@@ -632,7 +664,7 @@ class AppAuthTests(AppBase):
         self.gh.app_public_key = other_public
         self.gh.runners["acme"] = [("udooh-full", "online")]
         self.cycles()
-        self.assertTrue(any(line.startswith("acme: skipped this cycle") and "401" in line for line in self.logs),
+        self.assertTrue(any(line.startswith("ERROR: acme: skipped this cycle") and "401" in line for line in self.logs),
                         self.logs)
 
     def test_secrets_never_reach_logs_errors_or_state(self):

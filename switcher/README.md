@@ -44,7 +44,7 @@ Fallback: tokens, `GITHUB_TOKEN_<ORG>` per org or `GITHUB_TOKEN` for all. Per or
 `GITHUB_TOKEN_<ORG>`, then the App, then `GITHUB_TOKEN`. That lets one org keep a token while the others use the App.
 
 In the log: the first lines say `credential GitHub App <id>` or `credential token` per org. An org the App is
-not installed on is skipped each check with `<org>: GitHub App not installed on this org`; the others carry on.
+not installed on is skipped each check with `ERROR: <org>: GitHub App not installed on this org`; the others carry on.
 A bad key setting stops the switcher at start with a `config error:` line that says what is wrong.
 
 ## Run it
@@ -63,6 +63,9 @@ A bad key setting stops the switcher at start with a `config error:` line that s
 3. When a decision is made or changes, and every `RECONCILE_EVERY_CYCLES` checks: every repo with its kind, value and
    result (`created`, `updated from ...`, `unchanged`, or `would ...` in a dry run).
 4. Otherwise: only changes, plus one summary line per org per check. A restart always lists everything again.
+5. Problems start with `ERROR:` (a repo it could not set, an org skipped this check) or `WARNING:` (minutes
+   unreadable), so log viewers colour them and you can search for them. A run with no problems contains neither
+   word, and the summary names failures only when there are some (`, 2 failed`).
 
 ## Tests
 

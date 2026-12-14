@@ -305,7 +305,7 @@ Workflows and labels do not change. To force a CPU type while both are online, u
 | Compose files | `docker compose config` passed. Not deployed. |
 | Runner image | Not built on ARM64 or x86. |
 | Acceptance workflow | YAML parses. Not run. |
-| Switcher | 48 unit tests pass against a fake GitHub, including GitHub App sign-in checked with a real RSA signature. Token mode has run against `udooh-com`; App sign-in has not run against real GitHub yet. |
+| Switcher | 50 unit tests pass against a fake GitHub, including GitHub App sign-in checked with a real RSA signature. Token mode has run against `udooh-com`; App sign-in has not run against real GitHub yet. |
 
 Most likely to need a fix on first deploy:
 

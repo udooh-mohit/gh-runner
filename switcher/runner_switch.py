@@ -355,7 +355,7 @@ def minutes_message(cfg: Config, org: str, used, reason) -> str:
     if used is None:
         hint = " (the token may need the organization permission 'Administration: Read')" \
             if reason in ("GitHub returned 403", "GitHub returned 404") else ""
-        return f"{org}: could not read Actions minutes, {reason}{hint}; treating them as available"
+        return f"WARNING: {org}: could not read Actions minutes, {reason}{hint}; treating them as available"
     if used < switch_at:
         return (f"{org}: Actions minutes {used:g} of {cfg.included_minutes:g} used this month, "
                 f"{switch_at - used:g} left before the switch point ({switch_at:g})")
@@ -494,7 +494,7 @@ def run_org(cfg: Config, org: str, gh: GitHub, state: dict, today: dt.date, log,
             counts["failed"] += 1
             hint = " (the token cannot see this repo, or lacks 'Variables: Read and write' on it)" \
                 if error.status in (403, 404) else ""
-            log(f"{slug}: could not set {cfg.variable}={value}, {error}{hint}")
+            log(f"ERROR: {slug}: could not set {cfg.variable}={value}, {error}{hint}")
             continue
         counts["unchanged" if result == "unchanged" else "changed"] += 1
         if result != "unchanged" or list_all:
@@ -504,8 +504,9 @@ def run_org(cfg: Config, org: str, gh: GitHub, state: dict, today: dt.date, log,
     total = sum(counts.values())
     log(f"{org}: strategy {strategy}, full online={online['full']}, lite online={online['lite']}; "
         f"{total} repos: {counts['changed']} {'to change' if cfg.dry_run else 'changed'}, "
-        f"{counts['unchanged']} already right, {counts['waiting']} waiting, {counts['skipped']} skipped, "
-        f"{counts['failed']} failed")
+        f"{counts['unchanged']} already right, {counts['waiting']} waiting, {counts['skipped']} skipped"
+        # Only name failures when there are some: log viewers colour any line with "failed" in it as an error.
+        + (f", {counts['failed']} failed" if counts["failed"] else ""))
 
 
 def run_cycle(cfg: Config, state: dict, make_client, today: dt.date, log) -> None:
@@ -517,9 +518,9 @@ def run_cycle(cfg: Config, state: dict, make_client, today: dt.date, log) -> Non
         try:
             run_org(cfg, org, make_client(org), state, today, log, full_check)
         except AppNotInstalled:
-            log(f"{org}: GitHub App not installed on this org")
+            log(f"ERROR: {org}: GitHub App not installed on this org")
         except (ApiError, AuthError) as error:
-            log(f"{org}: skipped this cycle, {error}")
+            log(f"ERROR: {org}: skipped this cycle, {error}")
     state["cycle"] = cycle + 1
 
 

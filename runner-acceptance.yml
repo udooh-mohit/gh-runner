@@ -1,0 +1,243 @@
+# Put this in .github/workflows/ of any private repo in the org, then run it by hand.
+# Every job must pass before real workflows move to the runner.
+# Actions are referenced by tag here. Pin them to commit SHAs to match your repos' convention.
+name: Runner acceptance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-acceptance
+  cancel-in-progress: true
+
+jobs:
+  toolchain:
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    steps:
+      - name: Preinstalled tools
+        run: |
+          uname -m
+          git --version && git lfs version
+          java -version && mvn -version
+          node -v && npm -v && yarn -v && pnpm -v
+          python3 --version && jq --version
+          sudo -n true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Versions from the setup actions
+        run: |
+          java -version 2>&1 | grep -q '"17\.'
+          node -v | grep -q '^v20\.'
+      - name: Maven build
+        run: |
+          mkdir -p mvn-probe/src/main/java && cd mvn-probe
+          cat > pom.xml <<'EOF'
+          <project xmlns="http://maven.apache.org/POM/4.0.0">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>probe</groupId><artifactId>probe</artifactId><version>1</version>
+            <properties>
+              <maven.compiler.release>17</maven.compiler.release>
+              <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+            </properties>
+          </project>
+          EOF
+          echo 'public class Main { public static void main(String[] a) { System.out.println("maven ok"); } }' \
+            > src/main/java/Main.java
+          mvn -B -q package
+          java -cp target/classes Main | grep -q 'maven ok'
+      - name: Node build
+        run: |
+          mkdir node-probe && cd node-probe && npm init -y >/dev/null
+          npm install --no-audit --no-fund typescript
+          echo 'const x: string = "node ok"; console.log(x);' > a.ts
+          npx tsc a.ts && node a.js | grep -q 'node ok'
+      - name: Write the cache probe
+        run: mkdir -p cache-probe && echo "${{ github.run_id }}" > cache-probe/id
+      - uses: actions/cache/save@v4
+        with:
+          path: cache-probe
+          key: acceptance-${{ github.run_id }}
+
+  docker:
+    needs: toolchain
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: cache-probe
+          key: acceptance-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - name: Cache round trip
+        run: test "$(cat cache-probe/id)" = "${{ github.run_id }}"
+      - name: Build, run, published port on localhost
+        run: |
+          docker version && docker buildx version && docker compose version
+          mkdir app && cd app
+          printf 'FROM nginx:alpine\nRUN echo docker-ok > /usr/share/nginx/html/index.html\n' > Dockerfile
+          docker build -t acceptance-web .
+          docker run -d --name web -p 8080:80 acceptance-web
+          for i in $(seq 1 20); do curl -fsS localhost:8080 >/dev/null 2>&1 && break; sleep 1; done
+          curl -fsS localhost:8080 | grep -q docker-ok
+          docker rm -f web
+      - name: Bind mount from the workspace
+        run: |
+          echo mounted > probe.txt
+          test "$(docker run --rm -v "$PWD:/w" alpine cat /w/probe.txt)" = mounted
+      - name: Compose up
+        working-directory: app
+        run: |
+          cat > compose.yaml <<'EOF'
+          services:
+            web:
+              build: .
+              ports: ["8081:80"]
+          EOF
+          docker compose up -d --build
+          for i in $(seq 1 20); do curl -fsS localhost:8081 >/dev/null 2>&1 && break; sleep 1; done
+          curl -fsS localhost:8081 | grep -q docker-ok
+          docker compose down -v
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Cross-build an x86 image
+        working-directory: app
+        run: |
+          docker buildx build --platform linux/amd64 --load -t acceptance-amd64 .
+          test "$(docker run --rm --platform linux/amd64 acceptance-amd64 uname -m)" = x86_64
+      - name: Cloud metadata endpoint is blocked
+        if: runner.environment == 'self-hosted'
+        run: |
+          if curl -s -m 5 -o /dev/null http://169.254.169.254/opc/v2/instance/; then
+            echo "metadata endpoint reachable from the runner"; exit 1
+          fi
+          if docker run --rm alpine wget -q -T 5 -O /dev/null http://169.254.169.254/opc/v2/instance/; then
+            echo "metadata endpoint reachable from a job container"; exit 1
+          fi
+
+  services:
+    needs: docker
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: acceptance-only
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pacceptance-only"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+    steps:
+      - name: MySQL service on localhost
+        run: |
+          nc -z 127.0.0.1 3306
+          docker run --rm --network host mysql:8.4 \
+            mysql -h127.0.0.1 -uroot -pacceptance-only -e 'select 1'
+
+  container-job:
+    needs: services
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    container:
+      image: mcr.microsoft.com/playwright:v1.49.1-noble
+    services:
+      redis:
+        image: redis:7-alpine
+    steps:
+      - name: Pinned Playwright image, three browsers
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund playwright@1.49.1
+          cat > pw.mjs <<'EOF'
+          import { chromium, firefox, webkit } from 'playwright';
+          for (const [name, type] of Object.entries({ chromium, firefox, webkit })) {
+            const browser = await type.launch();
+            const page = await browser.newPage();
+            await page.setContent('<h1 id="t">ok</h1>');
+            const text = await page.textContent('#t');
+            await browser.close();
+            if (text !== 'ok') throw new Error(`${name} failed`);
+            console.log(`${name} ok`);
+          }
+          EOF
+          node pw.mjs
+      - name: Service container by name
+        run: node -e "require('net').connect(6379,'redis').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"
+
+  browsers:
+    needs: container-job
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    steps:
+      - name: Install test libraries
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund playwright@latest puppeteer selenium-webdriver
+          npx playwright install chromium firefox webkit
+      - name: Playwright, three browsers
+        run: |
+          cat > pw.mjs <<'EOF'
+          import { chromium, firefox, webkit } from 'playwright';
+          for (const [name, type] of Object.entries({ chromium, firefox, webkit })) {
+            const browser = await type.launch({ headless: process.env.HEADED !== '1' });
+            const page = await browser.newPage();
+            await page.setContent('<h1 id="t">ok</h1>');
+            const text = await page.textContent('#t');
+            await page.screenshot({ path: `${name}.png` });
+            await browser.close();
+            if (text !== 'ok') throw new Error(`${name} failed`);
+            console.log(`${name} ok`);
+          }
+          EOF
+          node pw.mjs
+      - name: Playwright headed under Xvfb
+        run: HEADED=1 xvfb-run -a node pw.mjs
+      - name: Puppeteer on system Chromium
+        run: |
+          cat > pptr.mjs <<'EOF'
+          import puppeteer from 'puppeteer';
+          const browser = await puppeteer.launch({ args: ['--no-sandbox'] });
+          const page = await browser.newPage();
+          await page.setContent('<title>ok</title>');
+          const title = await page.title();
+          console.log(await browser.version());
+          await browser.close();
+          if (title !== 'ok') throw new Error('puppeteer failed');
+          EOF
+          node pptr.mjs
+      - name: Selenium on Chromium and Firefox
+        run: |
+          cat > selenium.mjs <<'EOF'
+          import { Builder } from 'selenium-webdriver';
+          import chrome from 'selenium-webdriver/chrome.js';
+          import firefox from 'selenium-webdriver/firefox.js';
+          const check = async (driver, name) => {
+            try {
+              await driver.get('data:text/html,<title>ok</title>');
+              if ((await driver.getTitle()) !== 'ok') throw new Error(`${name} failed`);
+              console.log(`${name} ok`);
+            } finally {
+              await driver.quit();
+            }
+          };
+          await check(await new Builder().forBrowser('chrome')
+            .setChromeOptions(new chrome.Options().setChromeBinaryPath(process.env.CHROME_BIN)
+              .addArguments('--headless=new', '--no-sandbox', '--disable-dev-shm-usage'))
+            .setChromeService(new chrome.ServiceBuilder(process.env.CHROMEDRIVER))
+            .build(), 'selenium chromium');
+          await check(await new Builder().forBrowser('firefox')
+            .setFirefoxOptions(new firefox.Options().addArguments('-headless'))
+            .setFirefoxService(new firefox.ServiceBuilder(process.env.GECKODRIVER))
+            .build(), 'selenium firefox');
+          EOF
+          CHROMEDRIVER="$(command -v chromedriver)" GECKODRIVER="$(command -v geckodriver)" node selenium.mjs

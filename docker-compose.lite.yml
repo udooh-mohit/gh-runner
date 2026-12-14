@@ -1,0 +1,41 @@
+# Lite runner for jobs that need no Docker and no browsers: Node builds, lint, Pages deploys.
+# One container, no privileged sidecar. Deploy it beside the full stack, or instead of it.
+services:
+  runner:
+    build:
+      context: .
+      args:
+        INSTALL_JAVA: ${INSTALL_JAVA:-false}
+        INSTALL_BROWSERS: ${INSTALL_BROWSERS:-false}
+        INSTALL_CHROME: ${INSTALL_CHROME:-false}
+    image: ${RUNNER_IMAGE:-gh-runner:lite}
+    restart: unless-stopped
+    environment:
+      GITHUB_ORG: ${GITHUB_ORG:?set GITHUB_ORG}
+      RUNNER_NAME: ${RUNNER_NAME:-}
+      RUNNER_KIND: lite
+      RUNNER_LABELS: ${RUNNER_LABELS:-udooh-lite}
+      RUNNER_GROUP: ${RUNNER_GROUP:-Default}
+      DOCKER_ENABLED: "false"
+      DISABLE_AUTO_UPDATE: ${DISABLE_AUTO_UPDATE:-false}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_PRIVATE_KEY_B64: ${GITHUB_APP_PRIVATE_KEY_B64:-}
+      GITHUB_APP_INSTALLATION_ID: ${GITHUB_APP_INSTALLATION_ID:-}
+      ACCESS_TOKEN: ${ACCESS_TOKEN:-}
+    volumes:
+      - runner-home:/runner
+      - toolcache:/opt/hostedtoolcache
+      - runner-cache:/home/runner
+    stop_grace_period: 60s
+    cpus: ${RUNNER_CPUS:-2}
+    mem_limit: ${RUNNER_MEMORY:-2g}
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  runner-home:
+  toolcache:
+  runner-cache:

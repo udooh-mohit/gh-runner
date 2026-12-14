@@ -1,0 +1,84 @@
+# One runner pair for one GitHub org. Deploy this file three times in Dokploy,
+# once per org, each with its own env values. Nothing is shared between stacks.
+services:
+  dind:
+    image: ${DIND_IMAGE:-docker:dind}
+    privileged: true
+    restart: unless-stopped
+    hostname: ${RUNNER_NAME:-gh-runner-full}
+    environment:
+      DOCKER_TLS_CERTDIR: ""
+      DOCKERHUB_MIRROR: ${DOCKERHUB_MIRROR:-}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        # Block the cloud metadata endpoint for jobs and for containers that jobs start.
+        iptables -t raw -I OUTPUT -d 169.254.169.254 -p tcp --dport 80 -j DROP \
+          && iptables -t raw -I PREROUTING -d 169.254.169.254 -p tcp --dport 80 -j DROP \
+          || echo "WARNING: metadata block not applied, the acceptance workflow will fail on it"
+        set -- dockerd --host=unix:///var/run/docker.sock --host=unix:///dind-sock/docker.sock --group=1001
+        [ -n "$$DOCKERHUB_MIRROR" ] && set -- "$$@" --registry-mirror="$$DOCKERHUB_MIRROR"
+        exec dockerd-entrypoint.sh "$$@"
+    volumes:
+      - docker-data:/var/lib/docker
+      - dind-sock:/dind-sock
+      # Same paths as in the runner, so bind mounts, container jobs and services see real files.
+      - runner-home:/runner
+      - toolcache:/opt/hostedtoolcache
+    healthcheck:
+      test: ["CMD", "docker", "-H", "unix:///dind-sock/docker.sock", "info"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    cpus: ${DIND_CPUS:-3}
+    mem_limit: ${DIND_MEMORY:-3g}
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  runner:
+    build:
+      context: .
+      args:
+        INSTALL_JAVA: ${INSTALL_JAVA:-true}
+        INSTALL_BROWSERS: ${INSTALL_BROWSERS:-true}
+        INSTALL_CHROME: ${INSTALL_CHROME:-false}
+    image: ${RUNNER_IMAGE:-gh-runner:full}
+    restart: unless-stopped
+    # Shares the sidecar's network, so a published port (services:, docker run -p) is on localhost.
+    network_mode: "service:dind"
+    depends_on:
+      dind:
+        condition: service_healthy
+    environment:
+      GITHUB_ORG: ${GITHUB_ORG:?set GITHUB_ORG}
+      RUNNER_NAME: ${RUNNER_NAME:-}
+      RUNNER_KIND: full
+      RUNNER_LABELS: ${RUNNER_LABELS:-udooh-full}
+      RUNNER_GROUP: ${RUNNER_GROUP:-Default}
+      PRUNE_AT_PERCENT: ${PRUNE_AT_PERCENT:-75}
+      DISABLE_AUTO_UPDATE: ${DISABLE_AUTO_UPDATE:-false}
+      # Credentials: set the GitHub App pair, or ACCESS_TOKEN. Only this service receives them.
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_PRIVATE_KEY_B64: ${GITHUB_APP_PRIVATE_KEY_B64:-}
+      GITHUB_APP_INSTALLATION_ID: ${GITHUB_APP_INSTALLATION_ID:-}
+      ACCESS_TOKEN: ${ACCESS_TOKEN:-}
+    volumes:
+      - runner-home:/runner
+      - toolcache:/opt/hostedtoolcache
+      - dind-sock:/dind-sock
+      - runner-cache:/home/runner
+    shm_size: 2gb
+    stop_grace_period: 60s
+    cpus: ${RUNNER_CPUS:-3}
+    mem_limit: ${RUNNER_MEMORY:-4g}
+    logging: *logging
+
+volumes:
+  docker-data:
+  dind-sock:
+  runner-home:
+  toolcache:
+  runner-cache:

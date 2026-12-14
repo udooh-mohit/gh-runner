@@ -9,16 +9,16 @@ Full documentation: `DOCUMENTATION.md`.
 
 | File | Purpose |
 | --- | --- |
-| `Dockerfile` | Runner image: Ubuntu 24.04, Docker CLI, Node, JDK, Maven, Chromium, Firefox, drivers, Playwright libraries |
-| `entrypoint.sh` | Cleans up, registers one ephemeral runner, runs one job, exits |
-| `docker-compose.yml` | The full runner pair |
-| `docker-compose.lite.yml` | The lite runner, no Docker |
-| `.env.example` | Every setting, with comments |
-| `runner-acceptance.yml` | Workflow that proves the runner can do everything |
+| `runner/Dockerfile` | Runner image: Ubuntu 24.04, Docker CLI, Node, JDK, Maven, Chromium, Firefox, drivers, Playwright libraries |
+| `runner/entrypoint.sh` | Cleans up, registers one ephemeral runner, runs one job, exits |
+| `runner/docker-compose.yml` | The full runner pair |
+| `runner/docker-compose.lite.yml` | The lite runner, no Docker |
+| `runner/.env.example` | Every setting, with comments |
+| `runner/runner-acceptance.yml` | Workflow that proves the runner can do everything |
 
 ## Full or lite
 
-| | Full (`docker-compose.yml`) | Lite (`docker-compose.lite.yml`) |
+| | Full (`runner/docker-compose.yml`) | Lite (`runner/docker-compose.lite.yml`) |
 | --- | --- | --- |
 | For | Docker builds, service containers, browser tests, Java | Node builds, lint, Pages deploys |
 | Containers | Runner plus privileged Docker sidecar | Runner only, not privileged |
@@ -69,11 +69,11 @@ When the host disk passes `PRUNE_AT_PERCENT`, the stack prunes its own images an
 1. In the org, open Settings, Actions, Runner groups. Free orgs only have the Default group. Make sure it does not allow public repositories.
 2. In Settings, Actions, General, keep "Run workflows from fork pull requests" off.
 3. Create the credential. Preferred: a GitHub App with the organization permission "Self-hosted runners: Read and write", installed on the org. Fallback: a fine-grained token with the same permission.
-4. In Dokploy, create a Compose service from the repo that holds these files. Paste the values from `.env.example` into its environment. Credentials go only there.
+4. In Dokploy, create a Compose service from this repo with compose path `./runner/docker-compose.yml` (or `./runner/docker-compose.lite.yml`). Paste the values from `runner/.env.example` into its environment. Credentials go only there.
 5. Deploy. The first build takes a while because it installs browsers. Later stacks reuse the built layers.
 6. Check Settings, Actions, Runners. The runner should show as Idle with the label `udooh-full`.
 7. Set the `RUNNER` variable on each repo. On a free org, org-level variables may not reach private repos, so use the switcher in `switcher/` or set it per repo by hand.
-8. Copy `runner-acceptance.yml` into `.github/workflows/` of a private repo and run it by hand. All five jobs must pass.
+8. Copy `runner/runner-acceptance.yml` into `.github/workflows/` of a private repo and run it by hand. All five jobs must pass.
 
 ## Using it in workflows
 

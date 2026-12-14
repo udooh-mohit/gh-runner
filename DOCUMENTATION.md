@@ -20,12 +20,12 @@ Goals:
 
 | Part | Files | What it does |
 | --- | --- | --- |
-| Runner image | `Dockerfile` | Ubuntu 24.04 image with the GitHub runner and the tools jobs need. Add-ons can be switched off. |
-| Runner start script | `entrypoint.sh` | Cleans up, registers one runner, runs one job, exits. |
-| Full runner stack | `docker-compose.yml` | Runner plus a private Docker daemon (Docker-in-Docker). For heavy jobs. |
-| Lite runner stack | `docker-compose.lite.yml` | Runner only, no Docker, not privileged. For light jobs. |
-| Runner settings | `.env.example` | Every runner setting, with comments. |
-| Acceptance workflow | `runner-acceptance.yml` | Proves a new runner can do everything listed in section 6. |
+| Runner image | `runner/Dockerfile` | Ubuntu 24.04 image with the GitHub runner and the tools jobs need. Add-ons can be switched off. |
+| Runner start script | `runner/entrypoint.sh` | Cleans up, registers one runner, runs one job, exits. |
+| Full runner stack | `runner/docker-compose.yml` | Runner plus a private Docker daemon (Docker-in-Docker). For heavy jobs. |
+| Lite runner stack | `runner/docker-compose.lite.yml` | Runner only, no Docker, not privileged. For light jobs. |
+| Runner settings | `runner/.env.example` | Every runner setting, with comments. |
+| Acceptance workflow | `runner/runner-acceptance.yml` | Proves a new runner can do everything listed in section 6. |
 | Switcher | `switcher/` | Small service that sets each repo's `RUNNER` variable from a strategy. |
 | Quick reference | `README.md`, `switcher/README.md` | Short setup and usage notes. |
 
@@ -182,7 +182,7 @@ Decision table:
 
 ## 7. Configuration reference
 
-### 7.1 Runner stacks (`.env.example`)
+### 7.1 Runner stacks (`runner/.env.example`)
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -233,7 +233,7 @@ Org names in setting names are upper case with dashes as underscores: `udooh-org
 3. In `udooh-org`: confirm the Default runner group does not allow public repos and fork PRs are off.
 4. Create the `udooh-org` credential and deploy the full stack in Dokploy.
 5. Check the runner shows as Idle under Settings, Actions, Runners.
-6. Copy `runner-acceptance.yml` into a private repo, set its `RUNNER` variable to `udooh-full`, run it by hand.
+6. Copy `runner/runner-acceptance.yml` into a private repo, set its `RUNNER` variable to `udooh-full`, run it by hand.
    All five jobs must pass.
 7. Repeat for `udoofy`, then `udooh-com`. Add lite stacks where wanted.
 8. Change `runs-on` in each repo's workflows to the line in section 6.2. One PR per repo, through normal review.
@@ -288,7 +288,7 @@ Workflows and labels do not change. To force a CPU type while both are online, u
 
 | Item | Status |
 | --- | --- |
-| `entrypoint.sh` | Bash syntax check passed. Not run. |
+| `runner/entrypoint.sh` | Bash syntax check passed. Not run. |
 | Compose files | `docker compose config` passed. Not deployed. |
 | Runner image | Not built on ARM64 or x86. |
 | Acceptance workflow | YAML parses. Not run. |

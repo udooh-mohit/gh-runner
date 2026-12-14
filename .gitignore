@@ -1,0 +1,16 @@
+# Real settings and credentials. Only the .env.example files belong in git.
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# GitHub App private keys and other key material
+*.pem
+*.key
+
+# Switcher state and Python leftovers
+state.json
+__pycache__/
+*.pyc

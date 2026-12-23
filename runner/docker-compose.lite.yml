@@ -10,6 +10,7 @@ services:
         INSTALL_BROWSERS: ${INSTALL_BROWSERS:-false}
         INSTALL_CHROME: ${INSTALL_CHROME:-false}
         PLAYWRIGHT_VERSION: ${PLAYWRIGHT_VERSION:-}
+        INSTALL_ANDROID: ${INSTALL_ANDROID:-false}
     image: ${RUNNER_IMAGE:-gh-runner:lite}
     restart: unless-stopped
     environment:
@@ -19,6 +20,7 @@ services:
       RUNNER_KIND: lite
       RUNNER_LABELS: ${RUNNER_LABELS:-udooh-lite}
       RUNNER_GROUP: ${RUNNER_GROUP:-Default}
+      NO_DEFAULT_LABELS: ${NO_DEFAULT_LABELS:-false}
       DOCKER_ENABLED: "false"
       DISABLE_AUTO_UPDATE: ${DISABLE_AUTO_UPDATE:-false}
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}

@@ -46,6 +46,7 @@ services:
         INSTALL_BROWSERS: ${INSTALL_BROWSERS:-true}
         INSTALL_CHROME: ${INSTALL_CHROME:-false}
         PLAYWRIGHT_VERSION: ${PLAYWRIGHT_VERSION:-}
+        INSTALL_ANDROID: ${INSTALL_ANDROID:-false}
     image: ${RUNNER_IMAGE:-gh-runner:full}
     restart: unless-stopped
     # Shares the sidecar's network, so a published port (services:, docker run -p) is on localhost.
@@ -60,6 +61,7 @@ services:
       RUNNER_KIND: full
       RUNNER_LABELS: ${RUNNER_LABELS:-udooh-full}
       RUNNER_GROUP: ${RUNNER_GROUP:-Default}
+      NO_DEFAULT_LABELS: ${NO_DEFAULT_LABELS:-false}
       PRUNE_AT_PERCENT: ${PRUNE_AT_PERCENT:-75}
       DISABLE_AUTO_UPDATE: ${DISABLE_AUTO_UPDATE:-false}
       # Credentials: set the GitHub App pair, or ACCESS_TOKEN. Only this service receives them.

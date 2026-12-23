@@ -114,11 +114,15 @@ args=(--unattended --url "$SCOPE_URL" --token "$reg"
   --work _work --ephemeral --replace)
 # Runner groups exist only in orgs.
 [ -n "$GITHUB_REPO" ] || args+=(--runnergroup "$RUNNER_GROUP")
+# Without self-hosted, Linux and the CPU type, only jobs that ask for RUNNER_LABELS land here.
+[ "${NO_DEFAULT_LABELS:-false}" = "true" ] && args+=(--no-default-labels)
 [ "${DISABLE_AUTO_UPDATE:-false}" = "true" ] && args+=(--disableupdate)
 ./config.sh "${args[@]}" || fail "runner registration failed"
 
 # Chromium baked in with PLAYWRIGHT_VERSION. Without it, Playwright keeps using the cached ~/.cache/ms-playwright.
 [ -d /opt/ms-playwright ] && export PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+# The SDK baked in with INSTALL_ANDROID. Gradle finds it through ANDROID_HOME.
+[ -d /opt/android-sdk ] && export ANDROID_HOME=/opt/android-sdk ANDROID_SDK_ROOT=/opt/android-sdk
 
 # 6. Drop every credential before any job code runs. exec keeps them out of /proc/1/environ too.
 unset token reg ACCESS_TOKEN GITHUB_APP_ID GITHUB_APP_PRIVATE_KEY_B64 GITHUB_APP_INSTALLATION_ID

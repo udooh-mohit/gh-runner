@@ -14,6 +14,11 @@ ARG INSTALL_CHROME=false
 # Playwright's own Chromium at this @playwright/test version, for example 1.63.0. Empty: not installed. Works on
 # ARM64 and x86, and needs none of the INSTALL_BROWSERS packages.
 ARG PLAYWRIGHT_VERSION=
+# Android's SDK for Gradle builds. x86 only: Google's Linux build tools have no ARM64 version. Needs INSTALL_JAVA.
+ARG INSTALL_ANDROID=false
+# The number in Google's download name: https://developer.android.com/studio#command-line-tools-only
+ARG ANDROID_TOOLS_BUILD=15859902
+ARG ANDROID_PACKAGES="platform-tools platforms;android-36 build-tools;36.0.0"
 
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
@@ -96,6 +101,23 @@ RUN if [ -n "${PLAYWRIGHT_VERSION}" ]; then \
       rm -rf /var/lib/apt/lists/* /root/.npm; \
     fi
 
+# Add-on: Android SDK. Gradle downloads any other SDK package a project asks for, so the licences are accepted here.
+RUN if [ "${INSTALL_ANDROID}" = "true" ]; then \
+      if [ "$(dpkg --print-architecture)" != "amd64" ]; then \
+        echo "INSTALL_ANDROID=true needs an x86 server."; exit 1; \
+      fi; \
+      if [ "${INSTALL_JAVA}" != "true" ]; then echo "INSTALL_ANDROID=true needs INSTALL_JAVA=true."; exit 1; fi; \
+      curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_TOOLS_BUILD}_latest.zip" -o /tmp/tools.zip; \
+      mkdir -p /opt/android-sdk/cmdline-tools; \
+      unzip -q /tmp/tools.zip -d /opt/android-sdk/cmdline-tools; \
+      mv /opt/android-sdk/cmdline-tools/cmdline-tools /opt/android-sdk/cmdline-tools/latest; \
+      rm /tmp/tools.zip; \
+      (yes || true) | /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null; \
+      read -ra packages <<< "${ANDROID_PACKAGES}"; \
+      /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager "${packages[@]}" > /dev/null; \
+      ls /opt/android-sdk; \
+    fi
+
 # runner user (uid 1001, same as GitHub-hosted) with passwordless sudo, plus the shared paths.
 # /var/run/docker.sock points at the sidecar's socket, so tools that hardcode that path work.
 RUN groupadd -g 1001 runner; \
@@ -104,7 +126,7 @@ RUN groupadd -g 1001 runner; \
     chmod 0440 /etc/sudoers.d/runner; \
     mkdir -p /runner /opt/hostedtoolcache /opt/runner-dist /dind-sock; \
     chown runner:runner /runner /opt/hostedtoolcache /opt/runner-dist; \
-    if [ -d /opt/ms-playwright ]; then chown -R runner:runner /opt/ms-playwright; fi; \
+    for d in /opt/ms-playwright /opt/android-sdk; do if [ -d "$d" ]; then chown -R runner:runner "$d"; fi; done; \
     ln -sf /dind-sock/docker.sock /var/run/docker.sock
 
 # GitHub runner, unpacked to a staging dir. The entrypoint copies it onto the shared /runner volume.

@@ -124,6 +124,12 @@ args=(--unattended --url "$SCOPE_URL" --token "$reg"
 # The SDK baked in with INSTALL_ANDROID. Gradle finds it through ANDROID_HOME.
 [ -d /opt/android-sdk ] && export ANDROID_HOME=/opt/android-sdk ANDROID_SDK_ROOT=/opt/android-sdk
 
+# On a small server, Gradle's memory: this file wins over the project's own gradle.properties.
+if [ -n "${GRADLE_JVMARGS:-}" ]; then
+  mkdir -p /home/runner/.gradle
+  printf 'org.gradle.jvmargs=%s\n' "$GRADLE_JVMARGS" > /home/runner/.gradle/gradle.properties
+fi
+
 # 6. Drop every credential before any job code runs. exec keeps them out of /proc/1/environ too.
 unset token reg ACCESS_TOKEN GITHUB_APP_ID GITHUB_APP_PRIVATE_KEY_B64 GITHUB_APP_INSTALLATION_ID
 log "runner ${RUNNER_NAME} registered, waiting for one job"

@@ -16,7 +16,6 @@ to register a runner for that one repository. For the player, follow `PLAYER.md`
 | `runner/entrypoint.sh` | Cleans up, registers one ephemeral runner, runs one job, exits |
 | `runner/docker-compose.yml` | The full runner pair |
 | `runner/docker-compose.lite.yml` | The lite runner, no Docker |
-| `ANDROID.md`, `runner/android.env.example` | Setup for an x86 runner for Android builds |
 | `PLAYER.md`, `runner/player.env.example` | Setup for the runner that serves only `udooh-mohit/udooh-channel-player` |
 | `runner/.env.example` | Every setting, with comments |
 | `runner/runner-acceptance.yml` | Workflow that proves the runner can do everything |

@@ -1,45 +1,54 @@
 # Runner for the player (udooh-mohit/udooh-channel-player)
 
-A lite runner that serves this one private repository: no Docker inside jobs, not privileged, capped at 2 cores and
-4 GB, and last in line when the server is busy. Everything it runs is native ARM64. It does not use QEMU.
+One lite runner that, on an x86 server, runs every check of this one private repository: unit tests, browser tests, and the
+Android TV, Fire TV, LG and Samsung builds. No Docker inside jobs, not privileged. One job at a time.
 
-| Check | On this runner |
-| --- | --- |
-| `test` (types, unit tests, web build) | Yes |
-| `browser` (Playwright, Chromium) | Yes, with the Chromium baked in by `PLAYWRIGHT_VERSION` |
-| `webos` (LG), `tizen` (Samsung) | Yes |
-| `android` (Android TV, Fire TV) | No. Google's `aapt2` for Linux is x86 only. Switched off for now (Mohit, 23 Dec 2026) |
+Server: Ubuntu 24.04, 2 cores, 6 GB, 40 GB of free disk. `uname -m` must print `x86_64` for the Android builds. On
+`aarch64` (ARM) everything else runs, and Android stays switched off.
 
-One runner takes one job at a time, so a pull request's checks run one after another.
-Disk: allow about 10 GB for the image, the tool cache and the npm cache.
+Add swap once, because Android builds come close to 6 GB:
 
-## Set up
+```bash
+sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+```
 
-1. GitHub, Settings, Developer settings, Fine-grained tokens, Generate new token
-   (https://github.com/settings/personal-access-tokens/new). Resource owner `udooh-mohit`, Only select repositories:
-   `udooh-channel-player`, Repository permissions: Administration, Read and write. Nothing else.
-   This token can change that repository's settings, so it goes only into Dokploy, never into a chat, a file or an issue.
-2. Dokploy: open a project, Create Service, Compose. Source: this repository, branch `main`, compose path
-   `./runner/docker-compose.lite.yml`.
-3. Environment tab: paste `runner/player.env.example`, put the token after `ACCESS_TOKEN=`, save, then Deploy.
-4. https://github.com/udooh-mohit/udooh-channel-player/settings/actions/runners shows
-   `udooh-channel-player-lite-arm64-1` as Idle.
-5. https://github.com/udooh-mohit/udooh-channel-player/settings/variables/actions, Variables tab, two repository
-   variables: `RUNNER` = `udooh-lite` and `PW_CHANNEL` = `chromium`.
-   Set them only once step 4 shows Idle, or jobs wait for a runner that isn't there.
-6. Once, on the server, if it is an Oracle machine: stop jobs from reading the cloud metadata address.
-   `sudo iptables -I DOCKER-USER -d 169.254.169.254 -p tcp --dport 80 -j DROP`, then make it persistent.
+Skip it if `swapon --show` already lists some.
 
-## Go back to GitHub's runners
+## 1. Token
 
-Delete the `RUNNER` variable. Nothing in the player's workflows changes either way.
+https://github.com/settings/personal-access-tokens/new: resource owner `udooh-mohit`, only the repository
+`udooh-channel-player`, repository permission Administration, Read and write. Nothing else.
 
-## Android builds back on
+## 2a. Server with Dokploy
 
-They need an x86 Linux machine or GitHub's own runners. Leave `ANDROID_RUNNER` unset for GitHub's, or set it to an x86
-runner's label. Then open the `android` workflow in the player's Actions tab and choose Enable workflow.
-Run it before any Android TV or Fire TV release.
+Create a Compose service from this repository, branch `main`, compose path `./runner/docker-compose.lite.yml`.
+Paste `runner/player.env.example` into Environment, put the token after `ACCESS_TOKEN=`, save and deploy.
 
-## When the player's Playwright version changes
+## 2b. Plain Ubuntu server
 
-Set `PLAYWRIGHT_VERSION` to the same version and redeploy. Otherwise the browser check can't find its Chromium.
+```bash
+curl -fsSL https://get.docker.com | sudo sh
+git clone https://github.com/udooh-mohit/gh-runner.git
+cd gh-runner/runner
+cp player.env.example .env && chmod 600 .env
+nano .env        # put the token after ACCESS_TOKEN=
+sudo docker compose -f docker-compose.lite.yml up -d --build
+sudo docker compose -f docker-compose.lite.yml logs -f
+```
+
+The log ends with "registered, waiting for one job" and then "Listening for Jobs".
+
+## 3. GitHub
+
+1. https://github.com/udooh-mohit/udooh-channel-player/settings/actions/runners shows
+   `udooh-channel-player-lite-x64-1` (`arm64` on ARM) as Idle.
+2. https://github.com/udooh-mohit/udooh-channel-player/settings/variables/actions has `RUNNER` = `udooh-full`,
+   `PW_CHANNEL` = `chromium` and, on x86 only, `ANDROID_RUNNER` = `udooh-full`.
+3. On x86 only: Actions tab, `android` workflow, Enable workflow.
+
+## Later
+
+- To use GitHub's own machines again: delete `RUNNER` and `ANDROID_RUNNER`. That needs working billing.
+- When the player's Playwright version changes, change `PLAYWRIGHT_VERSION` and rebuild.
+- An Oracle Cloud server also needs the metadata rule in README.md, under "Full or lite".

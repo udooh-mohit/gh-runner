@@ -20,6 +20,7 @@ services:
       RUNNER_KIND: lite
       RUNNER_LABELS: ${RUNNER_LABELS:-udooh-lite}
       RUNNER_GROUP: ${RUNNER_GROUP:-Default}
+      GRADLE_JVMARGS: ${GRADLE_JVMARGS:-}
       NO_DEFAULT_LABELS: ${NO_DEFAULT_LABELS:-false}
       DOCKER_ENABLED: "false"
       DISABLE_AUTO_UPDATE: ${DISABLE_AUTO_UPDATE:-false}

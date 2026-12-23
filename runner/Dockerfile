@@ -15,6 +15,7 @@ ARG INSTALL_CHROME=false
 # ARM64 and x86, and needs none of the INSTALL_BROWSERS packages.
 ARG PLAYWRIGHT_VERSION=
 # Android's SDK for Gradle builds. x86 only: Google's Linux build tools have no ARM64 version. Needs INSTALL_JAVA.
+# true fails the build on ARM64; auto installs it on x86 and skips it on ARM64.
 ARG INSTALL_ANDROID=false
 # The number in Google's download name: https://developer.android.com/studio#command-line-tools-only
 ARG ANDROID_TOOLS_BUILD=15859902
@@ -102,11 +103,13 @@ RUN if [ -n "${PLAYWRIGHT_VERSION}" ]; then \
     fi
 
 # Add-on: Android SDK. Gradle downloads any other SDK package a project asks for, so the licences are accepted here.
-RUN if [ "${INSTALL_ANDROID}" = "true" ]; then \
+RUN if [ "${INSTALL_ANDROID}" = "auto" ] && [ "$(dpkg --print-architecture)" != "amd64" ]; then \
+      echo "ARM64: Android's SDK is skipped"; \
+    elif [ "${INSTALL_ANDROID}" = "true" ] || [ "${INSTALL_ANDROID}" = "auto" ]; then \
       if [ "$(dpkg --print-architecture)" != "amd64" ]; then \
         echo "INSTALL_ANDROID=true needs an x86 server."; exit 1; \
       fi; \
-      if [ "${INSTALL_JAVA}" != "true" ]; then echo "INSTALL_ANDROID=true needs INSTALL_JAVA=true."; exit 1; fi; \
+      if [ "${INSTALL_JAVA}" != "true" ]; then echo "INSTALL_ANDROID needs INSTALL_JAVA=true."; exit 1; fi; \
       curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_TOOLS_BUILD}_latest.zip" -o /tmp/tools.zip; \
       mkdir -p /opt/android-sdk/cmdline-tools; \
       unzip -q /tmp/tools.zip -d /opt/android-sdk/cmdline-tools; \

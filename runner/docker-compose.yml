@@ -30,7 +30,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
-    cpus: ${DIND_CPUS:-3}
+    cpus: ${DIND_CPUS:-2}
     mem_limit: ${DIND_MEMORY:-3g}
     logging: &logging
       driver: json-file
@@ -77,7 +77,7 @@ services:
       - runner-cache:/home/runner
     shm_size: 2gb
     stop_grace_period: 60s
-    cpus: ${RUNNER_CPUS:-3}
+    cpus: ${RUNNER_CPUS:-2}
     mem_limit: ${RUNNER_MEMORY:-4g}
     logging: *logging
 

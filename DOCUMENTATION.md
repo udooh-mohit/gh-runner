@@ -205,8 +205,8 @@ Decision table:
 | `RUNNER_GROUP` | `Default` | Free orgs only have Default |
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_B64`, `GITHUB_APP_INSTALLATION_ID` | empty | GitHub App credential |
 | `ACCESS_TOKEN` | empty | Fine-grained token, if no App |
-| `RUNNER_CPUS`, `RUNNER_MEMORY` | full 3 / 4g, lite 2 / 2g | Runner container limits |
-| `DIND_CPUS`, `DIND_MEMORY` | 3 / 3g | Docker daemon limits, full only |
+| `RUNNER_CPUS`, `RUNNER_MEMORY` | full 2 / 4g, lite 2 / 2g | Runner container limits |
+| `DIND_CPUS`, `DIND_MEMORY` | 2 / 3g | Docker daemon limits, full only |
 | `PRUNE_AT_PERCENT` | 75 | Host disk level that triggers pruning |
 | `INSTALL_JAVA`, `INSTALL_BROWSERS` | full true, lite false | Add-ons, need a rebuild |
 | `INSTALL_CHROME` | false | Google Chrome, x86 only |

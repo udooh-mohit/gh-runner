@@ -1,17 +1,32 @@
 #!/usr/bin/env bash
-# Registers one ephemeral org-level runner, runs exactly one job, then exits.
+# Registers one ephemeral runner (for an org, or for one repository), runs exactly one job, then exits.
 # The container's restart policy brings it back clean for the next job.
 set -euo pipefail
 
 log() { echo "[entrypoint] $*"; }
 fail() { log "ERROR: $*"; sleep 30; exit 1; }   # sleep so a bad config does not hammer the GitHub API
 
-: "${GITHUB_ORG:?GITHUB_ORG is required}"
+# GITHUB_REPO (owner/name) registers the runner for that repository only. It is the only way to serve a repository
+# under a personal account, which has no org-level runners. Otherwise GITHUB_ORG registers it for the whole org.
+GITHUB_ORG="${GITHUB_ORG:-}"
+GITHUB_REPO="${GITHUB_REPO:-}"
+if [ -n "$GITHUB_REPO" ]; then
+  [ -z "$GITHUB_ORG" ] || fail "set GITHUB_ORG or GITHUB_REPO, not both"
+  [[ "$GITHUB_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail "GITHUB_REPO must look like owner/name"
+  SCOPE_PATH="repos/${GITHUB_REPO}"
+  SCOPE_URL="https://github.com/${GITHUB_REPO}"
+  SCOPE_NAME="${GITHUB_REPO##*/}"
+else
+  [ -n "$GITHUB_ORG" ] || fail "set GITHUB_ORG, or GITHUB_REPO for one repository"
+  SCOPE_PATH="orgs/${GITHUB_ORG}"
+  SCOPE_URL="https://github.com/${GITHUB_ORG}"
+  SCOPE_NAME="$GITHUB_ORG"
+fi
 API="${GITHUB_API_URL:-https://api.github.com}"
 case "$(uname -m)" in aarch64|arm64) ARCH=arm64 ;; *) ARCH=x64 ;; esac
 RUNNER_KIND="${RUNNER_KIND:-full}"
 # The CPU type is in the default name, so an ARM and an x86 server can run side by side during a move.
-RUNNER_NAME="${RUNNER_NAME:-${GITHUB_ORG}-${RUNNER_KIND}-${ARCH}-1}"
+RUNNER_NAME="${RUNNER_NAME:-${SCOPE_NAME}-${RUNNER_KIND}-${ARCH}-1}"
 RUNNER_LABELS="${RUNNER_LABELS:-udooh-${RUNNER_KIND}}"
 RUNNER_GROUP="${RUNNER_GROUP:-Default}"
 PRUNE_AT_PERCENT="${PRUNE_AT_PERCENT:-75}"
@@ -19,7 +34,7 @@ DOCKER_ENABLED="${DOCKER_ENABLED:-true}"
 
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 
-# Prints a token that can call the org runner API: a GitHub App installation token, or the PAT.
+# Prints a token that can call the runner API: a GitHub App installation token, or the PAT.
 api_token() {
   if [ -n "${GITHUB_APP_ID:-}" ] && [ -n "${GITHUB_APP_PRIVATE_KEY_B64:-}" ]; then
     local key now header payload sig jwt inst
@@ -34,7 +49,7 @@ api_token() {
     inst="${GITHUB_APP_INSTALLATION_ID:-}"
     if [ -z "$inst" ]; then
       inst="$(curl -fsS -H "Authorization: Bearer ${jwt}" -H "Accept: application/vnd.github+json" \
-        "${API}/orgs/${GITHUB_ORG}/installation" | jq -r .id)"
+        "${API}/${SCOPE_PATH}/installation" | jq -r .id)"
     fi
     curl -fsS -X POST -H "Authorization: Bearer ${jwt}" -H "Accept: application/vnd.github+json" \
       "${API}/app/installations/${inst}/access_tokens" | jq -r .token
@@ -91,14 +106,19 @@ fi
 # 5. Register.
 token="$(api_token)" || fail "set GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY_B64, or ACCESS_TOKEN"
 reg="$(curl -fsS -X POST -H "Authorization: Bearer ${token}" -H "Accept: application/vnd.github+json" \
-  "${API}/orgs/${GITHUB_ORG}/actions/runners/registration-token" | jq -r .token)" || fail "could not get a registration token"
+  "${API}/${SCOPE_PATH}/actions/runners/registration-token" | jq -r .token)" || fail "could not get a registration token"
 [ -n "$reg" ] && [ "$reg" != "null" ] || fail "GitHub returned no registration token"
 
-args=(--unattended --url "https://github.com/${GITHUB_ORG}" --token "$reg"
-  --name "$RUNNER_NAME" --runnergroup "$RUNNER_GROUP" --labels "$RUNNER_LABELS"
+args=(--unattended --url "$SCOPE_URL" --token "$reg"
+  --name "$RUNNER_NAME" --labels "$RUNNER_LABELS"
   --work _work --ephemeral --replace)
+# Runner groups exist only in orgs.
+[ -n "$GITHUB_REPO" ] || args+=(--runnergroup "$RUNNER_GROUP")
 [ "${DISABLE_AUTO_UPDATE:-false}" = "true" ] && args+=(--disableupdate)
 ./config.sh "${args[@]}" || fail "runner registration failed"
+
+# Chromium baked in with PLAYWRIGHT_VERSION. Without it, Playwright keeps using the cached ~/.cache/ms-playwright.
+[ -d /opt/ms-playwright ] && export PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 
 # 6. Drop every credential before any job code runs. exec keeps them out of /proc/1/environ too.
 unset token reg ACCESS_TOKEN GITHUB_APP_ID GITHUB_APP_PRIVATE_KEY_B64 GITHUB_APP_INSTALLATION_ID

@@ -5,6 +5,9 @@ Deploy the same compose file three times, once for each org. The stacks share no
 
 Full documentation: `DOCUMENTATION.md`.
 
+A repository under a personal account cannot use an org's runner. Set `GITHUB_REPO=owner/name` instead of `GITHUB_ORG`
+to register a runner for that one repository. For the player, follow `PLAYER.md`.
+
 ## Files
 
 | File | Purpose |
@@ -13,6 +16,7 @@ Full documentation: `DOCUMENTATION.md`.
 | `runner/entrypoint.sh` | Cleans up, registers one ephemeral runner, runs one job, exits |
 | `runner/docker-compose.yml` | The full runner pair |
 | `runner/docker-compose.lite.yml` | The lite runner, no Docker |
+| `PLAYER.md`, `runner/player.env.example` | Setup for the runner that serves only `udooh-mohit/udooh-channel-player` |
 | `runner/.env.example` | Every setting, with comments |
 | `runner/runner-acceptance.yml` | Workflow that proves the runner can do everything |
 

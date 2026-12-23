@@ -1,4 +1,5 @@
-# Lite runner for jobs that need no Docker and no browsers: Node builds, lint, Pages deploys.
+# Lite runner for jobs that need no Docker: Node builds, lint, Pages deploys, and browser tests on Playwright's
+# Chromium when PLAYWRIGHT_VERSION is set.
 # One container, no privileged sidecar. Deploy it beside the full stack, or instead of it.
 services:
   runner:
@@ -8,10 +9,12 @@ services:
         INSTALL_JAVA: ${INSTALL_JAVA:-false}
         INSTALL_BROWSERS: ${INSTALL_BROWSERS:-false}
         INSTALL_CHROME: ${INSTALL_CHROME:-false}
+        PLAYWRIGHT_VERSION: ${PLAYWRIGHT_VERSION:-}
     image: ${RUNNER_IMAGE:-gh-runner:lite}
     restart: unless-stopped
     environment:
-      GITHUB_ORG: ${GITHUB_ORG:?set GITHUB_ORG}
+      GITHUB_ORG: ${GITHUB_ORG:-}
+      GITHUB_REPO: ${GITHUB_REPO:-}
       RUNNER_NAME: ${RUNNER_NAME:-}
       RUNNER_KIND: lite
       RUNNER_LABELS: ${RUNNER_LABELS:-udooh-lite}
@@ -26,9 +29,14 @@ services:
       - runner-home:/runner
       - toolcache:/opt/hostedtoolcache
       - runner-cache:/home/runner
+    shm_size: 1gb
     stop_grace_period: 60s
     cpus: ${RUNNER_CPUS:-2}
     mem_limit: ${RUNNER_MEMORY:-2g}
+    # Lower shares give way to the server's other containers when the CPU is busy (1024 is Docker's normal weight).
+    cpu_shares: ${RUNNER_CPU_SHARES:-1024}
+    # When the server runs out of memory, Linux stops a job before it stops another service.
+    oom_score_adj: 500
     logging:
       driver: json-file
       options:

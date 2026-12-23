@@ -11,6 +11,9 @@ ARG INSTALL_JAVA=true
 ARG INSTALL_BROWSERS=true
 # Google Chrome stable. x86 only: Google publishes no Linux ARM64 build.
 ARG INSTALL_CHROME=false
+# Playwright's own Chromium at this @playwright/test version, for example 1.63.0. Empty: not installed. Works on
+# ARM64 and x86, and needs none of the INSTALL_BROWSERS packages.
+ARG PLAYWRIGHT_VERSION=
 
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
@@ -84,6 +87,15 @@ RUN if [ "${INSTALL_CHROME}" = "true" ]; then \
       google-chrome --version; \
     fi
 
+# Add-on: Playwright's Chromium, for suites that run with channel "chromium" and never download a browser themselves.
+RUN if [ -n "${PLAYWRIGHT_VERSION}" ]; then \
+      apt-get update; \
+      PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+        npx -y "playwright@${PLAYWRIGHT_VERSION}" install --with-deps --no-shell chromium; \
+      apt-get install -y --no-install-recommends fonts-liberation fonts-noto-color-emoji; \
+      rm -rf /var/lib/apt/lists/* /root/.npm; \
+    fi
+
 # runner user (uid 1001, same as GitHub-hosted) with passwordless sudo, plus the shared paths.
 # /var/run/docker.sock points at the sidecar's socket, so tools that hardcode that path work.
 RUN groupadd -g 1001 runner; \
@@ -92,6 +104,7 @@ RUN groupadd -g 1001 runner; \
     chmod 0440 /etc/sudoers.d/runner; \
     mkdir -p /runner /opt/hostedtoolcache /opt/runner-dist /dind-sock; \
     chown runner:runner /runner /opt/hostedtoolcache /opt/runner-dist; \
+    if [ -d /opt/ms-playwright ]; then chown -R runner:runner /opt/ms-playwright; fi; \
     ln -sf /dind-sock/docker.sock /var/run/docker.sock
 
 # GitHub runner, unpacked to a staging dir. The entrypoint copies it onto the shared /runner volume.

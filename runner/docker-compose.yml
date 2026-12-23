@@ -45,6 +45,7 @@ services:
         INSTALL_JAVA: ${INSTALL_JAVA:-true}
         INSTALL_BROWSERS: ${INSTALL_BROWSERS:-true}
         INSTALL_CHROME: ${INSTALL_CHROME:-false}
+        PLAYWRIGHT_VERSION: ${PLAYWRIGHT_VERSION:-}
     image: ${RUNNER_IMAGE:-gh-runner:full}
     restart: unless-stopped
     # Shares the sidecar's network, so a published port (services:, docker run -p) is on localhost.
@@ -53,7 +54,8 @@ services:
       dind:
         condition: service_healthy
     environment:
-      GITHUB_ORG: ${GITHUB_ORG:?set GITHUB_ORG}
+      GITHUB_ORG: ${GITHUB_ORG:-}
+      GITHUB_REPO: ${GITHUB_REPO:-}
       RUNNER_NAME: ${RUNNER_NAME:-}
       RUNNER_KIND: full
       RUNNER_LABELS: ${RUNNER_LABELS:-udooh-full}

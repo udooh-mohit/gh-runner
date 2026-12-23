@@ -196,7 +196,10 @@ Decision table:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `GITHUB_ORG` | required | Org this stack serves |
+| `GITHUB_ORG` | this or `GITHUB_REPO` | Org this stack serves |
+| `GITHUB_REPO` | empty | One repository to serve, as `owner/name`. The only way to serve a personal account's repository |
+| `PLAYWRIGHT_VERSION` | empty | Bakes in Playwright's own Chromium for that version, ARM64 included |
+| `RUNNER_CPU_SHARES` | 1024 | Lite only. Lower gives way to the server's other containers |
 | `RUNNER_NAME` | `<org>-<kind>-<arch>-1` | Must be unique in the org |
 | `RUNNER_LABELS` | `udooh-full` or `udooh-lite` | Label workflows target |
 | `RUNNER_GROUP` | `Default` | Free orgs only have Default |
